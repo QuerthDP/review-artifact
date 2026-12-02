@@ -15,7 +15,8 @@ still has is left alone. For the others, in order:
 4. the latest commit touching the doc's file;
 5. the commit at the old commit's place in the series, among the commits that change something.
 
-A whole-commit change (reword, drop) moves only by rule 2: without its commit it has nothing to apply to. The first
+A whole-commit change (reword, drop, or insert: a new commit after it) moves only by rule 2: without its commit it has
+nothing to apply to. The first
 hash a doc was anchored to stays in `staleCommit`. The later commits a change names in `later` (the commits that edit
 its lines again, each with its own old and new lines) move by rule 2 as well."""
 import json, sys
@@ -72,7 +73,7 @@ def place(doc, old, new):
     was = next((c for c in old if c['sha'] == doc.get('commit')), None)
     same = [c for c in new if was and c.get('subject') == was.get('subject')]
     same = same[0] if len(same) == 1 else None
-    if doc.get('op') in ('reword', 'drop'):
+    if doc.get('op') in ('reword', 'drop', 'insert'):
         return ({'commit': same['sha']} if same else None)
     path, line, side = doc.get('path'), doc.get('line'), doc.get('side') or 'RIGHT'
     if was and path and line:

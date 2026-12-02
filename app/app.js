@@ -442,7 +442,7 @@
       const tip = kinds.filter(k => k[0]).map(k => k[0] + ' ' + (k[0] > 1 ? k[3] : k[2]));
       const viewed = isCommitViewed(c); if (viewed) tip.unshift('all files viewed');
       const b = document.createElement('button'); b.className = 'step' + (i === current ? ' active' : '') + (viewed ? ' viewed' : ''); b.dataset.ci = String(i); b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', i === current);
-      b.innerHTML = '<span class="n">' + (i + 1) + '/' + COMMITS.length + ' · ' + esc(c.short) + (isDropped(c.sha) ? ' · <span class="dropmark">dropped</span>' : '') + '</span>' + (viewed ? '<span class="viewmark" aria-hidden="true">✓</span>' : '') + '<span class="s">' + esc((Object.values(changes).find(x => x.commit === c.sha && x.op === 'reword' && x.status === 'accepted' && x.message) || {}).message ? String(Object.values(changes).find(x => x.commit === c.sha && x.op === 'reword' && x.status === 'accepted' && x.message).message).split('\n')[0] : c.subject) + '</span><span class="dots">' + dots + '</span>';
+      b.innerHTML = '<span class="n">' + (i + 1) + '/' + COMMITS.length + ' · ' + esc(c.short) + (isDropped(c.sha) ? ' · <span class="dropmark">dropped</span>' : '') + (addedAfter(c.sha).length ? ' · <span class="dropmark" title="The review branch has ' + addedAfter(c.sha).length + ' new commit' + (addedAfter(c.sha).length > 1 ? 's' : '') + ' after this one">+' + addedAfter(c.sha).length + '</span>' : '') + '</span>' + (viewed ? '<span class="viewmark" aria-hidden="true">✓</span>' : '') + '<span class="s">' + esc((Object.values(changes).find(x => x.commit === c.sha && x.op === 'reword' && x.status === 'accepted' && x.message) || {}).message ? String(Object.values(changes).find(x => x.commit === c.sha && x.op === 'reword' && x.status === 'accepted' && x.message).message).split('\n')[0] : c.subject) + '</span><span class="dots">' + dots + '</span>';
       if (tip.length) b.title = tip.join(' · ');
       b.onclick = () => go(i); el.appendChild(b);
     });
@@ -543,13 +543,24 @@
     const ci = sha === null ? -1 : COMMITS.findIndex(c => c.sha === sha); if (ci >= -1 && ci !== current) go(ci);
     setTimeout(() => { let el = document.getElementById(id); if (!el && fallbacks) { for (const f of fallbacks) if ((el = document.getElementById(f))) { toast('Line not in this diff; showing its file'); break; } } if (!el) { toast('Not shown in this view'); return; } if (el.tagName === 'DETAILS') el.open = true; const sec = el.closest('.file'); if (sec) { sec.classList.remove('collapsed'); sec.hidden = false; const tg = sec.querySelector('[data-toggle]'); if (tg) tg.textContent = '▾'; } setCursor(el, false); el.scrollIntoView({ block: 'center' }); flashRow(el); }, 0);
   }
-  // A change with no path acts on the whole commit: op "drop" removes it, op "reword" gives it a new message.
+  // A change with no path acts on the whole commit: op "drop" removes it, op "reword" gives it a new message, op "insert"
+  // adds a new commit right after it (message, and patch: a git diff; with split the patch is a part of this commit that
+  // moves into the new one).
   // A change with op "description" (no path) proposes new PR description text, as line arrays old/new. It is drawn under the
   // description on the overview, never on the review branch: Accept (own PR, local app) writes it to the PR body on GitHub.
   const isDescChg = ch => !!ch && ch.op === 'description';
   const PR_BODY_APPLY = PR_MINE && !!R.cfg.prBody;
-  const chgWhere = ch => isDescChg(ch) ? 'PR description' : ch.path ? ch.path + lineLabel(ch) : 'commit ' + ((COMMITS.find(c => c.sha === ch.commit) || {}).short || String(ch.commit || '').slice(0, 10)) + (ch.op === 'drop' ? ' · drop' : ' · new message');
+  const chgWhere = ch => isDescChg(ch) ? 'PR description' : ch.path ? ch.path + lineLabel(ch) : 'commit ' + ((COMMITS.find(c => c.sha === ch.commit) || {}).short || String(ch.commit || '').slice(0, 10)) + (ch.op === 'drop' ? ' · drop' : ch.op === 'insert' ? (ch.split ? ' · split' : ' · new commit after it') : ' · new message');
   const commitChanges = sha => Object.values(changes).filter(x => x.commit === sha && !x.path && x.op && !isDescChg(x) && x.status !== 'landed');
+  // The commits accepted changes added to the review branch right after a commit of the PR.
+  const addedAfter = sha => Object.values(changes).filter(x => x.commit === sha && !x.path && x.op === 'insert' && x.status === 'accepted');
+  // A patch as rows: file names, hunk headers and the added and removed lines.
+  const patchRows = p => String(p || '').split('\n').filter(l => !/^(diff --git |index [0-9a-f]+\.\.|--- |new file mode|deleted file mode|similarity index|\\ No newline)/.test(l)).map(l => {
+    if (l.startsWith('+++ ')) return '<div class="md-n">' + esc(l.slice(4).replace(/^[ab]\//, '')) + '</div>';
+    if (l.startsWith('@@')) return '<div class="md-n">' + esc(l) + '</div>';
+    const k = l[0] === '+' ? 'a' : l[0] === '-' ? 'd' : 'c';
+    return '<div class="md-' + k + '"><span class="marker">' + (k === 'a' ? '+' : k === 'd' ? '−' : ' ') + '</span>' + esc(l.slice(1)) + '</div>';
+  }).join('');
   // A commit an accepted change dropped from the review branch: marked next to its title and in the stepper.
   const isDropped = sha => Object.values(changes).some(x => x.commit === sha && !x.path && x.op === 'drop' && x.status === 'accepted');
   // A change shows only what it changes: a line diff of old and new, with two lines of context around each edit and the
@@ -580,6 +591,7 @@
     if (isDescChg(ch)) return '<div class="minidiff msgdiff">' + diffRows(ch.old || [], ch.new || [], esc, 2) + (ch.new && ch.new.length ? '' : '<div class="md-n">(the description is emptied)</div>') + '</div>';
     if (!ch.path && ch.op) {
       const cm = COMMITS.find(c => c.sha === ch.commit) || {}, oldMsg = ch.oldMessage || [cm.subject, cm.body].filter(Boolean).join('\n\n');
+      if (ch.op === 'insert') return '<div class="minidiff msgdiff">' + String(ch.message || '').split('\n').map(l => '<div class="md-a"><span class="marker">+</span>' + esc(l) + '</div>').join('') + '</div><div class="note">' + (ch.split ? 'These lines move out of this commit into the new one:' : 'The new commit changes:') + '</div><div class="minidiff">' + patchRows(ch.patch) + '</div>' + ((ch.later || []).length ? '<div class="note">' + ch.later.length + ' later commit' + (ch.later.length > 1 ? 's are' : ' is') + ' adapted to it.</div>' : '');
       if (ch.op === 'drop') return '<div class="minidiff msgdiff"><div class="md-d"><span class="marker">−</span>' + esc(cm.subject || oldMsg.split('\n')[0]) + '</div><div class="md-n">(the whole commit is dropped)</div></div>';
       return '<div class="minidiff msgdiff">' + diffRows(oldMsg.split('\n'), String(ch.message || '').split('\n'), esc, 2) + '</div>';
     }
@@ -615,7 +627,7 @@
       if (isDescChg(ch) && !PR_BODY_APPLY) { toast('Copy the new text from the card'); return; }
       if (!PR_MINE) {
         const cid = 'sugg_' + ch.id, fence = '```';
-        const body = (ch.reason || '') + (ch.path ? '\n\n' + fence + 'suggestion\n' + (ch.new || []).join('\n') + (ch.new && ch.new.length ? '\n' : '') + fence : ch.op === 'reword' ? '\n\nProposed commit message:\n\n' + String(ch.message || '').split('\n').map(l => '> ' + l).join('\n') : '\n\nThis commit could be dropped.');
+        const body = (ch.reason || '') + (ch.path ? '\n\n' + fence + 'suggestion\n' + (ch.new || []).join('\n') + (ch.new && ch.new.length ? '\n' : '') + fence : ch.op === 'reword' || ch.op === 'insert' ? '\n\n' + (ch.op === 'insert' ? 'Proposed new commit after this one:' : 'Proposed commit message:') + '\n\n' + String(ch.message || '').split('\n').map(l => '> ' + l).join('\n') : '\n\nThis commit could be dropped.');
         const doc = { commit: ch.commit, path: ch.path || null, line: ch.line || null, side: ch.path ? (ch.side || 'RIGHT') : null, startLine: ch.startLine || null, body, author: 'claude', status: 'queued', syncPending: true, createdAt: at };
         if (!await write(cid, doc, true)) return;
         if (!await writeChange(ch.id, { status: 'accepted', decidedAt: at, commentId: cid, error: null })) return;
@@ -651,11 +663,11 @@
     const auto = st === 'accepted' && (!!ch.autoApplied || mine), reword = ch.op === 'reword' && !ch.path;
     const redoEd = mine && (st === 'proposed' || st === 'failed') && !!openEdit && openEdit.redo === ch.id;
     const fold = (st === 'accepted' && !ch.revertError) || st === 'declined' || st === 'stale', folded = fold && (auto ? chgHidden.has(ch.id) : !chgOpen.has(ch.id));
-    const title = mine ? (st === 'accepted' ? '<b>' + (reword ? 'Message edited by you' : 'Edited by you') + '</b>' : st === 'declined' ? '<b class="struck">Your edit, discarded</b>' : st === 'stale' ? '<b>Your edit no longer applies: the PR changed under it</b>' : st === 'failed' ? '<b>Your edit is not on the review branch</b>' : '<b>Your edit, ' + (ch.revertedAt ? 'reverted' : 'not applied') + '</b>') : auto ? '<b>Applied at your request</b>' : st === 'accepted' ? '<b>Accepted</b>' : st === 'declined' ? '<b class="struck">Declined</b>' : st === 'stale' ? '<b>Not applied: the PR changed under it</b>' : isDescChg(ch) ? (st === 'accepted' ? '<b>Applied to the PR description</b>' : '<b>Proposed: new PR description</b>') : ch.op === 'drop' && !ch.path ? '<b>Proposed: drop this commit</b>' : ch.op === 'reword' && !ch.path ? '<b>Proposed: new commit message</b>' : '<b>Proposed change</b>';
+    const title = mine ? (st === 'accepted' ? '<b>' + (reword ? 'Message edited by you' : 'Edited by you') + '</b>' : st === 'declined' ? '<b class="struck">Your edit, discarded</b>' : st === 'stale' ? '<b>Your edit no longer applies: the PR changed under it</b>' : st === 'failed' ? '<b>Your edit is not on the review branch</b>' : '<b>Your edit, ' + (ch.revertedAt ? 'reverted' : 'not applied') + '</b>') : auto ? '<b>Applied at your request</b>' : st === 'accepted' ? '<b>Accepted</b>' : st === 'declined' ? '<b class="struck">Declined</b>' : st === 'stale' ? '<b>Not applied: the PR changed under it</b>' : isDescChg(ch) ? (st === 'accepted' ? '<b>Applied to the PR description</b>' : '<b>Proposed: new PR description</b>') : ch.op === 'drop' && !ch.path ? '<b>Proposed: drop this commit</b>' : ch.op === 'insert' && !ch.path ? (ch.split ? '<b>Proposed: move part of this commit into a new one after it</b>' : '<b>Proposed: a new commit after this one</b>') : ch.op === 'reword' && !ch.path ? '<b>Proposed: new commit message</b>' : '<b>Proposed change</b>';
     const spill = st === 'accepting' ? '<span class="pill revise">accepting</span>' : st === 'failed' ? (ch.conflict ? '<span class="pill revise" title="A later commit edits the same lines; Claude is adapting it">with Claude' + WAIT_DOTS + '</span>' : '<span class="pill warn">failed</span>') : st === 'proposed' ? (mine ? '' : '<span class="pill proposed">proposed</span>' + (ch.revertedAt ? '<span class="pill" title="Reverted on the review branch">reverted</span>' : '')) : ch.reverting ? '<span class="pill revise">reverting' + WAIT_DOTS + '</span>' : '';
     const sha = esc((ch.newCommit || '').slice(0, 10)), br = esc(ch.branch || 'the review branch');
     const pill = st !== 'accepted' ? '' : isDescChg(ch) ? (ch.applied === false ? '<span class="pill revise">writing to GitHub' + WAIT_DOTS + '</span>' : '<span class="pill queued">on GitHub</span>') : PR_MINE && ch.applied === false ? '<span class="pill revise" title="Claude is putting it on the review branch; no need to wait">applying' + WAIT_DOTS + '</span>' : !PR_MINE ? '<button class="pill queued linkbtn" data-act="gocomment" title="Go to the comment in your queue">' + (ch.path ? 'suggestion' : 'comment') + ' queued</button>' : ch.commitUrl ? '<a class="pill queued" href="' + esc(ch.commitUrl) + '" target="_blank" rel="noopener">' + (sha ? sha + ' on ' : 'on ') + br + '</a>' : '<span class="pill queued">' + (sha ? sha + ' on ' : 'on ') + br + '</span>';
-    const tip = isDescChg(ch) ? 'Writes the new text to the PR description on GitHub, if it has not changed there since' : PR_MINE ? (ch.path ? 'Claude folds it into the commit' : ch.op === 'drop' ? 'Claude drops the commit' : 'Claude rewrites the commit message') + ' and pushes the review branch to your fork' : ch.path ? 'Queues it as a GitHub suggestion in your pending review' : 'Queues it as a commit-level comment in your pending review';
+    const tip = isDescChg(ch) ? 'Writes the new text to the PR description on GitHub, if it has not changed there since' : PR_MINE ? (ch.path ? 'Claude folds it into the commit' : ch.op === 'drop' ? 'Claude drops the commit' : ch.op === 'insert' ? 'Claude adds the commit' : 'Claude rewrites the commit message') + ' and pushes the review branch to your fork' : ch.path ? 'Queues it as a GitHub suggestion in your pending review' : 'Queues it as a commit-level comment in your pending review';
     const na = st === 'proposed' || st === 'failed' ? acceptGroup(ch).length : 1, nr = canRevert(ch) ? revertGroup(ch).length : 0;
     const acc = '<button class="btn primary small" data-act="accept" title="' + tip + (na > 1 ? ', with the other ' + (na - 1) + ' change' + (na > 2 ? 's' : '') + ' of this request' : '') + '">' + (st === 'failed' ? 'Retry' : mine ? 'Apply again' : 'Accept') + (na > 1 ? ' all ' + na : '') + '</button>', dec = '<button class="btn small" data-act="decline">' + (mine ? 'Discard' : 'Decline') + '</button>';
     // Like a Claude comment, a change can go back to Claude with a note; it stays proposed (and cannot be accepted) until
@@ -1040,6 +1052,9 @@
       if (x.op === 'drop') { h2.classList.add('ovdrop'); h2.insertAdjacentHTML('afterend', '<div class="ovmsg"><span class="ovmark">dropped</span> (accepting…)</div>'); }
       else if (x.op === 'reword') h2.insertAdjacentHTML('afterend', '<div class="ovmsg"><span class="ovmark">new message</span> (accepting…)\n' + esc(x.message || '') + '</div>');
     });
+    // A commit added after this one exists only on the review branch: the page shows the PR's commits, so it is named
+    // here and becomes a commit of its own on the page once the review branch is pushed to the PR.
+    addedAfter(c.sha).forEach(x => { const m = el.querySelector('.msg') || el.querySelector('.meta') || h2; m.insertAdjacentHTML('afterend', '<div class="ovmsg"><span class="ovmark">' + (x.split ? 'split' : 'new commit') + '</span> On the review branch ' + (x.split ? 'part of this commit is now a commit of its own after it' : 'a new commit follows this one') + ': <b>' + esc(String(x.message || '').split('\n')[0]) + '</b>. ' + (x.split ? 'The diff below still shows the moved lines; ' : '') + 'It shows as a commit here after Push to the PR.</div>'); });
     if (isDropped(c.sha)) h2.insertAdjacentHTML('beforeend', ' <span class="pill dropped" title="Dropped from the review branch by an accepted change">dropped</span>');
     cchg.filter(x => x.status === 'accepted' && x.op === 'reword' && x.message).forEach(x => {
       const lines = String(x.message).split('\n'), subj = lines[0], body = lines.slice(1).join('\n').replace(/^\n+/, '');

@@ -377,8 +377,13 @@ def target_of(sha):
     ser = series(); subj = commits[idx]['subject']
     hits = [s for s, t in ser if t == subj]
     if len(hits) == 1: return hits[0], idx
+    # By place, among the commits the PR has too: a commit an accepted change added to the series does not count.
+    added = {subject_of(d) for d in DB['docs']['changes'].values() if d.get('op') == 'insert' and d.get('status') == 'accepted'}
+    ser = [x for x in ser if x[1] not in added]
     if idx < len(ser): return ser[idx][0], idx
     raise RuntimeError('cannot find the commit on the review branch')
+
+def subject_of(ch): return str(ch.get('message') or '').strip().split('\n')[0]
 
 def editor_env(action, target, msgfile=None):
     env = dict(os.environ, GIT_SEQUENCE_EDITOR=' '.join(map(shlex.quote, [sys.executable, '-I', os.path.join(R, 'local/seqedit.py'), action, target])))
@@ -427,6 +432,62 @@ def recommit(sha, tree, parent):
     env = dict(os.environ, GIT_AUTHOR_NAME=txt(am[1]), GIT_AUTHOR_EMAIL=txt(am[2]), GIT_AUTHOR_DATE=txt(am[3]), GIT_COMMITTER_DATE=txt(cm[1]))
     return wgitb('commit-tree', tree, '-p', parent, input=message, env=env).decode().strip()
 
+def apply_patch(tree, patch, reverse=False):
+    """The tree `tree` with a patch (`git diff` output) applied to it, or taken out of it with `reverse`; made in an index of its own."""
+    env = dict(os.environ, GIT_INDEX_FILE=os.path.join(STATE, 'snapshot.index'))
+    wgit('read-tree', tree, env=env)
+    try: wgitb('apply', '--cached', '--whitespace=nowarn', *(['-R'] if reverse else []), '-', input=(str(patch).rstrip('\n') + '\n').encode('utf-8', 'surrogateescape'), env=env)
+    except RuntimeError as e: raise RuntimeError(f'the patch does not apply: {str(e)[-200:]}')
+    return wgit('write-tree', env=env).strip()
+
+def replay_later(ser, at, parent, path=None, variants=None):
+    """Makes the commits after ser[at] again on `parent`, which stands for ser[at] now: each one as a three-way merge of
+    what it changed, or, for a commit in `variants` ({sha: {patch}}), as that patch on its new parent. Returns the new
+    tip. Raises FoldConflict, naming the commit, when a merge conflicts. A commit left with nothing to do is dropped."""
+    tree_of = lambda c: wgit('rev-parse', f'{c}^{{tree}}').strip()
+    for n, s in enumerate(ser[at + 1:]):
+        prev = ser[at + n]
+        if wgit('rev-parse', f'{s}^@').split() != [prev]: raise RuntimeError('the review branch is not a single line of commits')
+        if variants and s in variants: tree = apply_patch(tree_of(parent), variants[s].get('patch') or '')
+        else:
+            r = subprocess.run(['git', 'merge-tree', '--write-tree', '--name-only', f'--merge-base={prev}', parent, s], cwd=WT, capture_output=True, text=True)
+            out = r.stdout.split('\n')
+            if r.returncode == 1:
+                files = [f for f in out[1:out.index('')] if f] if '' in out else []
+                raise FoldConflict(f"{name_of(s)} edits the same lines of {', '.join(files) or path or 'a file'} again, or the ones right next to them")
+            if r.returncode: raise RuntimeError(f'git merge-tree: {(r.stderr or r.stdout).strip()[-300:]}')
+            tree = out[0].strip()
+        if tree == tree_of(parent) and tree_of(s) != tree_of(prev): continue  # the change did all this commit did
+        parent = recommit(s, tree, parent)
+    return parent
+
+def insert_commit(ch, target):
+    """Adds a commit to the series, right after `target`, with the doc's `message` and the user as author. Its content is
+    `patch`, a `git diff`. Usually the patch applies to the target's tree, and the later commits are replayed on the new
+    commit as three-way merges; one that conflicts needs an entry in `later` ({commit, patch}: what it changes, as a
+    diff against its new parent). With `split` the patch is a part of the target commit that moves into the new one:
+    the target is made again without it, the new commit has the tree the target had, and the later commits follow as
+    they are."""
+    message, patch = str(ch.get('message') or '').strip(), ch.get('patch') or ''
+    if not message or not str(patch).strip(): raise RuntimeError('a new commit needs a message and a patch')
+    ser = [s for s, _ in series()]; at = ser.index(target)
+    tree = wgit('rev-parse', f'{target}^{{tree}}').strip(); was = wgit('rev-parse', f'{target}^').strip()
+    commit = lambda t, p: wgitb('commit-tree', t, '-p', p, input=(message + '\n').encode('utf-8', 'surrogateescape')).decode().strip()
+    if ch.get('split'):
+        less = apply_patch(tree, patch, reverse=True)
+        if less == tree: raise RuntimeError('the patch takes nothing out of the commit')
+        parent = commit(tree, recommit(target, less, was))
+    else:
+        more = apply_patch(tree, patch)
+        if more == tree: raise RuntimeError('the patch changes nothing')
+        parent = commit(more, target)
+    variants = {}
+    for e in ch.get('later') or []:
+        s = target_of(e['commit'])[0]
+        if s not in ser[at + 1:]: raise RuntimeError(f"`later` names {str(e.get('commit'))[:10]}, which does not come after the new commit")
+        variants[s] = e
+    wgit('reset', '-q', '--hard', replay_later(ser, at, parent, None, variants))
+
 def carry_change(ch, target):
     """Folds a line change into its own commit and carries it through the later ones, as a rebase would, without touching
     the worktree until every commit is made: the commit's own version of the file gets the new lines, then each later
@@ -448,17 +509,7 @@ def carry_change(ch, target):
         if wgit('rev-parse', f'{s}^@').split() != [ser[at + n - 1] if n else was]: raise RuntimeError('the review branch is not a single line of commits')
     lines[i:i + len(old)] = new
     parent = recommit(target, with_blob(tree_of(target), ent[0], path, lines), was)
-    for n, s in enumerate(ser[at + 1:]):
-        prev = ser[at + n]
-        r = subprocess.run(['git', 'merge-tree', '--write-tree', '--name-only', f'--merge-base={prev}', parent, s], cwd=WT, capture_output=True, text=True)
-        out = r.stdout.split('\n')
-        if r.returncode == 1:
-            files = [f for f in out[1:out.index('')] if f] if '' in out else [path]
-            raise FoldConflict(f"{name_of(s)} edits the same lines of {', '.join(files) or path} again, or the ones right next to them")
-        if r.returncode: raise RuntimeError(f'git merge-tree: {(r.stderr or r.stdout).strip()[-300:]}')
-        tree = out[0].strip()
-        if tree == tree_of(parent) and tree_of(s) != tree_of(prev): continue  # the change did all this commit did
-        parent = recommit(s, tree, parent)
+    parent = replay_later(ser, at, parent, path)
     wgit('reset', '-q', '--hard', parent)
     return True
 
@@ -506,7 +557,8 @@ def vnum(keep):
 def apply_change(cid, ch):
     """Folds one change into its commit on the review branch (worktree at WT); returns the doc fields it sets."""
     target, idx = target_of(ch['commit'])
-    if ch.get('op') in ('drop', 'reword'):
+    if ch.get('op') == 'insert': insert_commit(ch, target)
+    elif ch.get('op') in ('drop', 'reword'):
         msg = None
         if ch['op'] == 'reword':
             msg = os.path.join(STATE, f'msg-{cid}.txt'); open(msg, 'w').write(ch.get('message', '').rstrip() + '\n')
@@ -518,7 +570,7 @@ def apply_change(cid, ch):
         wgit('add', '--', ch['path'])
         wgit('commit', '-q', f'--fixup={target}')
         wgit('rebase', '-q', '-i', '--autosquash', '--empty=drop', REVIEW['base'], env=dict(os.environ, GIT_SEQUENCE_EDITOR='true', GIT_EDITOR='true'))
-    new_commit = next((s for s, t in series() if t == (ch.get('message', '').split('\n')[0] if ch.get('op') == 'reword' else REVIEW['data']['commits'][idx]['subject'])), None)
+    new_commit = next((s for s, t in series() if t == (subject_of(ch) if ch.get('op') in ('reword', 'insert') else REVIEW['data']['commits'][idx]['subject'])), None)
     data = {'applied': True, 'status': 'accepted', 'branch': BRANCH, 'error': DEL, 'conflict': DEL}
     if new_commit and ch.get('op') != 'drop': data['newCommit'] = new_commit
     return data
@@ -600,7 +652,7 @@ def accept_change(cid):
         why = str(e) if isinstance(e, FoldConflict) else None
         commit_writes([{'op': 'update', 'col': 'changes', 'id': cid, 'data': {'status': 'failed', 'error': (why + ', so the later commit has to be adapted by hand.') if why else str(e)[:300], 'conflict': True if why else DEL}}])
         log('accept failed', cid, e)
-        sig = json.dumps([ch.get('old'), ch.get('new')])
+        sig = json.dumps([ch.get('old'), ch.get('new'), ch.get('patch'), ch.get('later')])
         if why and not (ASKED.get(cid, (None, 0))[0] == sig and time.time() - ASKED[cid][1] < 300):
             ASKED[cid] = (sig, time.time()); to_claude(None, f'[fold conflict {cid}] {why}')
 
@@ -670,6 +722,7 @@ def in_head(ch):
     tidy = lambda t: '\n'.join(x.rstrip() for x in (t or '').strip().split('\n'))
     if ch.get('op') == 'reword': return any(tidy('\n\n'.join(x for x in (c.get('subject'), c.get('body')) if x)) == tidy(ch.get('message')) for c in commits)
     if ch.get('op') == 'drop': return not any(c['sha'] == ch.get('commit') for c in commits)
+    if ch.get('op') == 'insert': return any(c.get('subject') == subject_of(ch) for c in commits)
     # A change carried through later commits shows in the head as its last variant; when the lines are gone from some
     # commit on, as the variant before that, in the commit before it.
     rev, pair = REVIEW['reviewVersion'], ch
