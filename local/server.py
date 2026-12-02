@@ -179,9 +179,9 @@ def watch_head():
             head, state, updated = (run('gh', 'api', f'repos/{SLUG}/pulls/{N}', '--jq', '.head.sha + " " + .state + " " + .updated_at').split() + ['', '', ''])[:3]
             if state and state != 'open': return close_down()
             if head and head != REVIEW.get('reviewVersion'):
-                old = REVIEW.get('reviewVersion'); build()
+                old, was = REVIEW.get('reviewVersion'), REVIEW['data']['commits']; build()
                 with lock: DB['version'] += 1; lock.notify_all()
-                to_claude(None, f'[new head {head}] the PR head moved from {old}; mark accepted changes landed or stale as the workflow says')
+                enqueue(lambda: head_moved(old, was))
             elif updated and updated != REVIEW.get('ghSeen'): refresh_gh(updated)
         except Exception as e: log('head check failed:', e)
 
@@ -521,6 +521,83 @@ def revert_change(cid):
         commit_writes(clear({'revertError': str(e)[:300]}))
         log('revert failed', cid, e)
 
+def reanchor(was):
+    """Moves the docs on commits the series no longer has to the commits that replace them (scripts/reanchor.py), so a
+    rebase, a reword or a split loses no comment. `was` is the series the page showed before; a commit older than that
+    is known by its subject alone, as long as the clone still has it."""
+    have = {c['sha'] for c in REVIEW['data']['commits']}
+    with lock: docs = json.loads(json.dumps(DB['docs']))
+    gone = {d['commit'] for col in COLS for d in docs[col].values() if d.get('commit') and d['commit'] not in have}
+    if not gone: return
+    was = was + [{'sha': s, 'subject': git('log', '-1', '--format=%s', s, check=False).strip(), 'files': []} for s in sorted(gone - {c['sha'] for c in was})]
+    tmp = tempfile.mkdtemp(prefix='reanchor-', dir=STATE)
+    try:
+        old, cur = os.path.join(tmp, 'old.json'), os.path.join(tmp, 'docs.json')
+        json.dump(was, open(old, 'w')); json.dump(docs, open(cur, 'w'))
+        writes = json.loads(run(sys.executable, '-I', os.path.join(R, 'scripts/reanchor.py'), old, os.path.join(STATE, 'diff.json'), cur))
+    finally: shutil.rmtree(tmp, ignore_errors=True)
+    if writes: commit_writes(writes); log('moved', len(writes), 'doc(s) to the commits of the new series')
+
+def in_head(ch):
+    """Whether the PR head already has an accepted change: its new message, no commit to drop, or its new lines where
+    the old ones were."""
+    commits = REVIEW['data']['commits']
+    tidy = lambda t: '\n'.join(x.rstrip() for x in (t or '').strip().split('\n'))
+    if ch.get('op') == 'reword': return any(tidy('\n\n'.join(x for x in (c.get('subject'), c.get('body')) if x)) == tidy(ch.get('message')) for c in commits)
+    if ch.get('op') == 'drop': return not any(c['sha'] == ch.get('commit') for c in commits)
+    text = git('show', f"{REVIEW['reviewVersion']}:{ch['path']}", check=False).split('\n')
+    near = ch.get('startLine') or ch.get('line') or 0
+    def at(block):
+        hits = [i for i in range(len(text) - len(block) + 1) if text[i:i + len(block)] == block] if block else []
+        return min((abs(i + 1 - near) for i in hits), default=None)
+    new, old = at(ch.get('new') or []), at(ch.get('old') or [])
+    if not ch.get('new'): return old is None
+    return new is not None and (old is None or new <= old)
+
+def restart_review_branch():
+    """On the viewer's own PR the review branch starts again from the new PR head, so the next accept never builds on a
+    series the PR no longer has. The accepted changes the head does not have yet are folded in again, in the order they
+    were accepted; one the head already has becomes landed and one that no longer applies becomes stale. The branch as
+    it was is kept as review/pr-<N>-v<k>. Returns what to tell Claude."""
+    if not REVIEW['data']['mine']: return ''
+    pending = sorted(((i, d) for i, d in DB['docs']['changes'].items() if d.get('status') == 'accepted' and d.get('applied') and d.get('op') != 'description'),
+                     key=lambda x: vnum(x[1].get('keptAs')))
+    if not pending and not git('rev-parse', '--verify', '-q', f'refs/heads/{BRANCH}', check=False).strip(): return ''
+    head = REVIEW['reviewVersion']
+    ensure_worktree()
+    if not pending and wgit('rev-parse', 'HEAD').strip() == head: return ''
+    keep_version()
+    wgit('reset', '-q', '--hard', head)
+    writes, datas, landed, kept, stale = [], [], [], [], []
+    off = {'applied': DEL, 'newCommit': DEL, 'commitUrl': DEL, 'compareUrl': DEL, 'keptAs': DEL}
+    for i, d in pending:
+        if in_head(d):
+            landed.append(i); writes.append({'op': 'update', 'col': 'changes', 'id': i, 'data': {'status': 'landed', 'error': DEL}}); continue
+        keep = keep_version()
+        try:
+            data = apply_change(i, d); data['keptAs'] = keep
+            kept.append(i); datas.append(data); writes.append({'op': 'update', 'col': 'changes', 'id': i, 'data': data})
+        except Exception as e:
+            wgit('rebase', '--abort', check=False); wgit('reset', '-q', '--hard', keep, check=False)
+            stale.append(i); writes.append({'op': 'update', 'col': 'changes', 'id': i, 'data': dict(off, status='stale', error=f'no longer applies to the new PR head: {str(e)[:200]}')})
+    push_branch(datas)
+    if writes: commit_writes(writes)
+    log('review branch restarted from', head[:10], '; landed', len(landed), ', folded in again', len(kept), ', stale', len(stale))
+    said = [f'{n} ({", ".join(ids)})' for n, ids in (('landed', landed), ('folded into the review branch again, still to be pushed', kept), ('stale, no longer applying', stale)) if ids]
+    return ' The review branch starts again from it' + ('; accepted changes: ' + '; '.join(said) if said else '') + '.'
+
+def head_moved(old, was):
+    """The PR head moved and the page data is rebuilt: keeps what the viewer did on the page (their comments and
+    conversations, and the changes they accepted but did not push yet), then tells Claude."""
+    head = REVIEW['reviewVersion']; note = ''
+    try: reanchor(was)
+    except Exception as e: log('moving the docs to the new series failed:', e)
+    try: note = restart_review_branch()
+    except Exception as e:
+        log('review branch restart failed:', e)
+        note = f' The review branch could not be restarted from it ({str(e)[:200]}); tell the user.'
+    to_claude(None, f'[new head {head}] the PR head moved from {old}.{note}')
+
 def push_review_branch(rest):
     ids = re.findall(r'[\w-]+', rest.split('(', 1)[1]) if '(' in rest else []
     repo = REVIEW.get('headRepo') or ''
@@ -586,7 +663,12 @@ def bind():
     sys.exit('no free port between 8765 and 8799')
 
 if __name__ == '__main__':
+    try: seen, was = json.load(open(os.path.join(STATE, 'ghsync.json'))).get('head'), json.load(open(os.path.join(STATE, 'diff.json')))
+    except (OSError, ValueError): seen, was = None, []
     build()
+    # A head that moved while no server ran is handled like one seen moving; docs left on unknown commits move either way.
+    if seen and seen != REVIEW['reviewVersion']: enqueue(lambda: head_moved(seen, was))
+    else: enqueue(lambda: reanchor(was))
     srv, port = bind()
     for t in (watch_head, watch_app, worker): threading.Thread(target=t, daemon=True).start()
     signal.signal(signal.SIGTERM, stop)
