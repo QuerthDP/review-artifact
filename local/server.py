@@ -523,6 +523,17 @@ def apply_change(cid, ch):
     if new_commit and ch.get('op') != 'drop': data['newCommit'] = new_commit
     return data
 
+def compare_url():
+    """GitHub's page of what the review branch changes against the PR as pushed: the two tips compared directly (two
+    dots; three would show everything since the merge base, the whole PR), in the repository that has the PR's branch."""
+    return f"https://github.com/{REVIEW.get('headRepo') or SLUG}/compare/{REVIEW['headRef']}..{LOGIN}:{BRANCH}"
+
+def fix_compare_links():
+    """Docs written by an earlier version carry a link that compares in the wrong repository, with three dots."""
+    url = compare_url()
+    writes = [{'op': 'update', 'col': 'changes', 'id': i, 'data': {'compareUrl': url}} for i, d in DB['docs']['changes'].items() if d.get('compareUrl') and d['compareUrl'] != url]
+    if writes: commit_writes(writes)
+
 def push_branch(datas):
     """Pushes the review branch to the user's fork with lease and adds the commit and compare links to each doc's fields."""
     if not FORK or NO_PUSH: return
@@ -530,7 +541,7 @@ def push_branch(datas):
     git('push', '-q', '--force-with-lease', FORK, f'{BRANCH}:{BRANCH}')
     for data in datas:
         if data.get('newCommit'): data['commitUrl'] = f"https://github.com/{LOGIN}/{NAME}/commit/{data['newCommit']}"
-        data['compareUrl'] = f"https://github.com/{SLUG}/compare/{REVIEW['headRef']}...{LOGIN}:{BRANCH}"
+        data['compareUrl'] = compare_url()
 
 def text_of(v): return v if isinstance(v, str) else '\n'.join(v or [])
 
@@ -796,6 +807,7 @@ if __name__ == '__main__':
     # A head that moved while no server ran is handled like one seen moving; docs left on unknown commits move either way.
     if seen and seen != REVIEW['reviewVersion']: enqueue(lambda: head_moved(seen, was))
     else: enqueue(lambda: reanchor(was))
+    enqueue(fix_compare_links)
     srv, port = bind()
     for t in (watch_head, watch_app, worker): threading.Thread(target=t, daemon=True).start()
     signal.signal(signal.SIGTERM, stop)
