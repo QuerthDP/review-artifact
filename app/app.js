@@ -242,11 +242,13 @@
   // named by its last line and its length: onChange and newEnd are that line's, ovSpan counts the lines. Null when the
   // rows do not stand together in one block.
   function ovAnchor(rows) {
-    const rs = rows.slice().sort((a, b) => a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1), last = rs[rs.length - 1], x = changes[last.dataset.chg];
-    const b = x ? liveBlock(x.commit, x.path, x.id) : null, at = rs.map(r => b ? ovIndex(b, r.dataset.chg, +r.dataset.ovi, true) : -1);
+    // A row is a line an accepted change wrote (chg, ovi) or a PR line its block leaves as it is (bchg, bovi).
+    const chg = r => r.dataset.bchg || r.dataset.chg, ovi = r => +(r.dataset.bchg ? r.dataset.bovi : r.dataset.ovi), nl = r => r.dataset.bchg ? r.dataset.bnl : r.dataset.nl;
+    const rs = rows.slice().sort((a, b) => a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1), last = rs[rs.length - 1], x = changes[chg(last)];
+    const b = x ? liveBlock(x.commit, x.path, x.id) : null, at = rs.map(r => b ? ovIndex(b, chg(r), ovi(r), true) : -1);
     if (at.some((k, n) => k < 0 || (n && k !== at[n - 1] + 1))) return null;
-    const one = rs.every((r, n) => r.dataset.chg === last.dataset.chg && (!n || +r.dataset.ovi === +rs[n - 1].dataset.ovi + 1));
-    return { commit: x.commit, commitIdx: current, path: x.path, line: x.line, startLine: x.startLine || null, side: 'RIGHT', onChange: x.id, newStart: +(one ? rs[0] : last).dataset.ovi, newEnd: +last.dataset.ovi, ovSpan: one ? null : rs.length, newLine: rs.map(r => r.dataset.nl).join('\n') };
+    const one = rs.every((r, n) => chg(r) === chg(last) && (!n || ovi(r) === ovi(rs[n - 1]) + 1));
+    return { commit: x.commit, commitIdx: current, path: x.path, line: x.line, startLine: x.startLine || null, side: 'RIGHT', onChange: x.id, newStart: ovi(one ? rs[0] : last), newEnd: ovi(last), ovSpan: one ? null : rs.length, newLine: rs.map(nl).join('\n') };
   }
   const ovMixed = () => toast('These lines do not stand together in one block of accepted changes: pick a range without the PR\'s own lines between them');
   function askOverlay(rows, kind) { const a = ovAnchor(rows); if (!a) { ovMixed(); return; } askAbout(Object.assign(a, { kind })); }
@@ -725,6 +727,8 @@
   // one, without the line buttons: it is asked about and edited on the change's own commit). Null when there is none.
   function variantAt(x, ci, f, loose) {
     if (x.status !== 'accepted' || !x.path || x.path !== f.path || !(x.later || []).length || !f.text) return null;
+    // A change whose lines a later accepted change has replaced altogether shows nowhere any more: its variants would be stale.
+    if (!liveBlock(x.commit, x.path, x.id)) return null;
     const at = COMMITS.findIndex(c => c.sha === x.commit); if (at < 0 || at >= ci) return null;
     let pair = x, best = at; x.later.forEach(e => { const k = COMMITS.findIndex(c => c.sha === e.commit); if (k > best && k <= ci) { best = k; pair = e; } });
     const old = pair.old || [], near = pair.startLine || pair.line || x.startLine || x.line || 0; if (!old.length) return null;
@@ -784,13 +788,43 @@
     });
     return blocks;
   }
+  // A block replaces a run of PR lines as a whole, but most lines of a large change may read as the PR has them. So a
+  // block is drawn as its real differences from the PR's lines: each run of lines that differ is a piece of its own
+  // (the PR lines it replaces; or none for lines only added: `ins`, drawn after PR line `line`), and the lines that
+  // read the same stay the PR's own rows. A piece knows its block (`parent`) and where its lines stand in it (`off`);
+  // the block knows, for each PR line it leaves as it is, which of its lines that is (`same`: PR line -> index).
+  function splitOvs(blocks, text) {
+    const out = [];
+    blocks.forEach(b => {
+      const s = b.startLine || b.line, e = b.line;
+      if (!text || !s || e > text.length) { out.push(b); return; }
+      b.same = {}; let n = s, c = 0, cur = null, k = 0;
+      const close = () => {
+        if (!cur) return;
+        const pc = Object.assign({}, b, { id: b.id + '#' + k++, parent: b, off: cur.c0, new: b.new.slice(cur.c0, cur.c0 + cur.adds), own: b.own.slice(cur.c0, cur.c0 + cur.adds), hang: null });
+        if (cur.dels.length) { pc.startLine = cur.dels.length > 1 ? cur.dels[0] : null; pc.line = cur.dels[cur.dels.length - 1]; } else { pc.ins = true; pc.startLine = null; pc.line = cur.n0 - 1; }
+        out.push(pc); cur = null;
+      };
+      lineDiff(text.slice(s - 1, e), b.new).forEach(op => {
+        if (op[0] === 'c') { close(); b.same[n] = c; n++; c++; return; }
+        if (!cur) cur = { dels: [], adds: 0, c0: c, n0: n };
+        if (op[0] === 'd') cur.dels.push(n++); else { cur.adds++; c++; }
+      });
+      close();
+    });
+    return out;
+  }
   // The block of a commit's file that holds the lines an accepted change wrote, as the review branch has it now.
   const liveBlock = (sha, path, id) => composeOvs(Object.values(changes).filter(x => x.status === 'accepted' && x.commit === sha && x.path === path && x.line && (x.side || 'RIGHT') === 'RIGHT')).find(b => b.own.some(o => o.x.id === id)) || null;
   // ---------- editing the code yourself ----------
   const fileOf = (sha, path) => { const c = COMMITS.find(c => c.sha === sha); return (c && c.files.find(f => f.path === path)) || null; };
   // What the review branch has in place of a commit's own lines of a file: the accepted changes of that commit and the
   // variants of changes carried over from earlier commits.
-  const liveOvs = (sha, path) => { const ci = COMMITS.findIndex(c => c.sha === sha), f = fileOf(sha, path); return Object.values(changes).filter(x => (x.status === 'accepted' || x.status === 'accepting') && x.commit === sha && x.path === path && x.line && (x.side || 'RIGHT') === 'RIGHT').concat(f ? Object.values(changes).map(x => variantAt(x, ci, f)).filter(Boolean) : []); };
+  const liveOvs = (sha, path) => {
+    const ci = COMMITS.findIndex(c => c.sha === sha), f = fileOf(sha, path), mine = Object.values(changes).filter(x => x.commit === sha && x.path === path && x.line && (x.side || 'RIGHT') === 'RIGHT');
+    const blocks = composeOvs(mine.filter(x => x.status === 'accepted').concat(f ? Object.values(changes).map(x => variantAt(x, ci, f, true)).filter(Boolean) : []));
+    return (f && f.text ? splitOvs(blocks, f.text) : blocks).filter(x => !x.ins).concat(mine.filter(x => x.status === 'accepting'));
+  };
   const sameLines = (a, b) => a.length === b.length && a.every((s, i) => s === b[i]);
   const countBlock = (text, block) => { let n = 0; for (let i = 0; i + block.length <= text.length; i++) if (block.every((s, k) => text[i + k] === s)) n++; return n; };
   // A commit's message as it is on the review branch: the latest accepted rewording, else the PR's.
@@ -1106,7 +1140,9 @@
       // Accepted changes (and, faded, those being accepted) on the viewer's PR: the replaced lines struck in amber, the new ones drawn after them.
       // A change carried through the later commits that edit its lines again (`later`) shows on each of them too, as the lines that commit gets.
       // Changes accepted on top of one another are drawn as one block with the lines the review branch has now (composeOvs).
-      const ovs = PR_MINE ? composeOvs(fileChanges.filter(x => x.status === 'accepted').concat(Object.values(changes).map(x => variantAt(x, current, f, true)).filter(Boolean))).concat(fileChanges.filter(x => x.status === 'accepting')) : [];
+      // Of a block only the lines that differ from the PR's are drawn over it (splitOvs); the others stay the PR's rows.
+      const ovBlocks = PR_MINE ? composeOvs(fileChanges.filter(x => x.status === 'accepted').concat(Object.values(changes).map(x => variantAt(x, current, f, true)).filter(Boolean))) : [];
+      const ovs = (f.text ? splitOvs(ovBlocks, f.text) : ovBlocks).concat(PR_MINE ? fileChanges.filter(x => x.status === 'accepting') : []);
       const cols = split ? 4 : 3;
       const cellNum = (side, line, cls) => '<td class="num ' + cls + '">' + (line != null ? '<span class="lbtns"><button class="addbtn" data-side="' + side + '" data-line="' + line + '" title="Queue a GitHub comment on this line" aria-label="Queue a GitHub comment on this line">+</button>' + (side === 'RIGHT' ? '<button class="modbtn" title="Ask Claude to change this line" aria-label="Ask Claude to change this line">✎</button>' + (CAN_EDIT ? '<button class="editbtn" title="Edit this line yourself" aria-label="Edit this line yourself">✏︎</button>' : '') : '') + '<button class="askbtn" title="Ask Claude about this line" aria-label="Ask Claude about this line">?</button></span>' + line : '') + '</td>';
       const lang = langOf(f.path);
@@ -1118,7 +1154,7 @@
       const edHere = !!openEdit && !openEdit.redo && !!openEdit.path && openEdit.commit === c.sha && openEdit.path === f.path; let edPlaced = false;
       const ovRow = (b, s, n) => {
         // The line is numbered by its place in the block; it belongs to the change that wrote it, as that change's i-th new line.
-        const o = b.own ? b.own[n] : { x: b, i: n }, x = o.x, i = o.i, no = (b.startLine || b.line) + n;
+        const o = b.own ? b.own[n] : { x: b, i: n }, x = o.x, i = o.i, no = b.ins ? '' : (b.startLine || b.line) + n;
         const tr = document.createElement('tr'), pv = x.status === 'accepting'; tr.className = 'ovnew' + (pv ? ' prev' : ' done');
         // An accepted change is drawn as the plain new version, numbered from the first line it replaces; only a change still being accepted is marked as a preview.
         const g = pv ? '<td class="num ovg"><span class="ovmark">preview</span></td>' : x.variant ? '<td class="num a" title="' + esc(x.variant) + '">' + no + '</td>' : '<td class="num a"><span class="lbtns"><button class="modbtn" title="Ask Claude to change this line" aria-label="Ask Claude to change this line">✎</button>' + (CAN_EDIT ? '<button class="editbtn" title="Edit this line yourself" aria-label="Edit this line yourself">✏︎</button>' : '') + '<button class="askbtn" title="Ask Claude about this line" aria-label="Ask Claude about this line">?</button></span>' + no + '</td>', code = '<td class="code ' + (pv ? 'ovn' : 'a') + (split ? ' r' : '') + '"><span class="marker">+</span>' + hl(s, lang) + '</td>';
@@ -1155,8 +1191,9 @@
         fileChanges.forEach(ch => { const k = ovAnchorOf(ch, b); if (k != null) at(k).chs.push(ch); });
         return h;
       };
-      const ovThreadRow = (b, i, lineEl) => {
-        if (!b.own) return null;
+      const ovThreadRow = (pc, n, lineEl) => {
+        if (!pc.own) return null;
+        const b = pc.parent || pc, i = (pc.off || 0) + n;
         const here = ovHang(b)[i] || { convs: [], chs: [] }, convs = here.convs, chsHere = here.chs;
         const ask = openAsk && openAsk.onChange && openAsk.newEnd != null && b.ids.has(openAsk.onChange) && ovIndex(b, openAsk.onChange, openAsk.newEnd) === i;
         const ed = edHere && openEdit.onChange && b.ids.has(openEdit.onChange) && ovIndex(b, openEdit.onChange, openEdit.newEnd) === i;
@@ -1197,11 +1234,12 @@
         tr.querySelectorAll('.modbtn').forEach(b => b.onclick = e => { const r = refOf(b); askAbout(withRange({ commit: c.sha, commitIdx: current, path: f.path, line: r.line, side: r.side, kind: 'modify' }, tr, e)); });
         tr.querySelectorAll('.editbtn').forEach(b => b.onclick = e => { const r = refOf(b); editCode(withRange({ commit: c.sha, commitIdx: current, path: f.path, line: r.line, side: 'RIGHT', kind: 'edit' }, tr, e)); });
         tr.querySelectorAll('.addbtn').forEach(b => b.onclick = e => { openComposer = withRange({ commit: c.sha, commitIdx: current, path: f.path, line: parseInt(b.dataset.line, 10), side: b.dataset.side }, tr, e); editing = null; renderAll(); setTimeout(() => { const t = document.getElementById('composer-ta'); if (t) t.scrollIntoView({ block: 'center' }); }, 0); });
-        const rr = refs.find(r => r.side === 'RIGHT'), ov = rr ? ovs.filter(x => rr.line >= (x.startLine || x.line) && rr.line <= x.line) : [];
+        const rr = refs.find(r => r.side === 'RIGHT'), ov = rr ? ovs.filter(x => !x.ins && rr.line >= (x.startLine || x.line) && rr.line <= x.line) : [];
         // Lines an accepted change replaced are hidden (their comments and the change card still show below); a change being accepted strikes them.
         // An accepted change rewrites the commit's new side only: its old lines stay as removed lines (left side), and a row with nothing on the old side is hidden.
         if (ov.some(x => x.status === 'accepted')) {
           const tds = tr.children, oldNum = tds[0], oldCode = split ? tds[1] : tds[2], hasOld = split ? !oldCode.classList.contains('empty') : oldNum.textContent.trim() !== '' || !!oldNum.querySelector('[data-side="LEFT"]');
+          tr.classList.add('ovgone');
           if (!hasOld) tr.hidden = true;
           else {
             if (split) { tds[2].className = 'num empty'; tds[2].innerHTML = ''; tds[3].className = 'code r empty'; tds[3].innerHTML = ''; const a = ov.find(x => x.status === 'accepted'); (ovSlots[a.id] = ovSlots[a.id] || []).push(tr); }
@@ -1212,13 +1250,21 @@
         else if (ov.length) { const cs = tr.querySelectorAll('td.code'), cell = cs[cs.length - 1]; if (cell && !cell.classList.contains('empty')) cell.classList.add('ovold'); tr.classList.add('ovprev'); }
         tbody.appendChild(tr);
         // A change accepted later over the same lines replaces this one's new lines (e.g. a reworded comment, later deleted with its block).
-        const superseded = x => ovs.some(y => y !== x && y.status === 'accepted' && (y.startLine || y.line) <= (x.startLine || x.line) && y.line >= x.line && String(y.decidedAt || y.at || '') > String(x.decidedAt || x.at || ''));
+        const superseded = x => ovs.some(y => y !== x && !y.ins && y.status === 'accepted' && (y.startLine || y.line) <= (x.startLine || x.line) && y.line >= x.line && String(y.decidedAt || y.at || '') > String(x.decidedAt || x.at || ''));
         ov.filter(x => x.line === rr.line && !superseded(x)).forEach(x => (x.new || []).forEach((s, i) => {
           // In the split view the new lines fill the right side of the removed lines first, so a replaced line sits beside its replacement.
           const slot = x.status === 'accepted' && (ovSlots[x.id] || [])[i];
           if (slot) { const r = ovRow(x, s, i), num = r.children[2], code = r.children[3]; slot.children[3].replaceWith(code); slot.children[2].replaceWith(num); slot.classList.add('ovfill'); slot.dataset.chg = r.dataset.chg; slot.dataset.nl = s; slot.dataset.ovi = r.dataset.ovi; const tr2 = x.status === 'accepted' && ovThreadRow(x, i, slot); if (tr2) { let at = slot; while (at.nextElementSibling && at.nextElementSibling.classList.contains('cmt')) at = at.nextElementSibling; at.after(tr2); } }
           else { const r = ovRow(x, s, i); tbody.appendChild(r); const tr2 = x.status === 'accepted' && ovThreadRow(x, i, r); if (tr2) tbody.appendChild(tr2); }
         }));
+        if (rr) {
+          // Lines an accepted change only added, after this line.
+          ovs.filter(x => x.ins && x.line === rr.line).forEach(x => x.new.forEach((s, i) => { const r = ovRow(x, s, i); tbody.appendChild(r); const tr2 = ovThreadRow(x, i, r); if (tr2) tbody.appendChild(tr2); }));
+          // A line a block leaves as the PR has it is still a line of that block: what was asked about it hangs here,
+          // and a range may run from it into the block's other lines.
+          const inB = ov.length ? null : ovBlocks.find(b => b.same && b.same[rr.line] != null);
+          if (inB) { const k = inB.same[rr.line], o = inB.own[k]; if (changes[o.x.id]) { tr.dataset.bchg = o.x.id; tr.dataset.bovi = o.i; tr.dataset.bnl = inB.new[k]; } const tr2 = ovThreadRow(inB, k, tr); if (tr2) tbody.appendChild(tr2); }
+        }
         const row = threadRow(refs, tr); if (row) tbody.appendChild(row);
       }
       // GitHub-style context expansion: the unchanged lines between hunks come from the file's full text at this commit.
@@ -1249,11 +1295,20 @@
         }
         for (let n = to - bot + 1; n <= to; n++) ctxRow(n, delta);
       }
+      // A piece inside a folded gap is shown with three lines around it; the rest of the gap stays folded on both sides.
+      function gaps(gi, from, to, delta, header) {
+        const C = 3, inner = !text ? [] : ovs.map(x => [x.ins ? Math.max(1, x.line) : (x.startLine || x.line), Math.max(1, x.line)]).filter(r => r[0] > from && r[1] < to).sort((a, b) => a[0] - b[0]);
+        if (!inner.length) { gap(gi, from, to, delta, header); return; }
+        const a = Math.max(from, inner[0][0] - C), b = Math.min(to, inner[0][1] + C);
+        gap(gi + '_a', from, a - 1, delta, header);
+        for (let n = a; n <= b; n++) ctxRow(n, delta);
+        gaps(gi + '_b', b + 1, to, delta, null);
+      }
       const span = h => { const m = /@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(h.header); return { o: +m[1], oc: m[2] == null ? 1 : +m[2], n: +m[3], nc: m[4] == null ? 1 : +m[4] }; };
       let prevEnd = 0, delta = 0;
       f.hunks.forEach((h, hi) => {
         const sp = span(h);
-        gap(hi, prevEnd + 1, sp.n - 1, sp.n - sp.o, h.header);
+        gaps(hi, prevEnd + 1, sp.n - 1, sp.n - sp.o, h.header);
         prevEnd = sp.n + sp.nc - 1; delta = (sp.n + sp.nc) - (sp.o + sp.oc);
         if (!split) {
           h.lines.forEach(l => {
@@ -1283,7 +1338,7 @@
           }
         }
       });
-      if (text && f.hunks.length) gap(f.hunks.length, prevEnd + 1, text.length, delta, null);
+      if (text && f.hunks.length) gaps(f.hunks.length, prevEnd + 1, text.length, delta, null);
       table.appendChild(tbody); wrap.appendChild(table); sec.appendChild(wrap);
       const lost = fileComments.filter(x => !anchored.has(x.id)), lostChg = fileChanges.filter(x => !anchoredChg.has(x.id));
       if (lost.length || lostChg.length) { const th = document.createElement('div'); th.className = 'thread'; const h = document.createElement('div'); h.className = 'empty'; h.textContent = 'Comments whose line is outside this diff:'; th.appendChild(h); lost.forEach(x => th.appendChild(card(x))); lostChg.forEach(x => th.appendChild(changeCard(x))); wrap.appendChild(th); }
@@ -1791,8 +1846,11 @@
     const ovRows = picked ? picked.filter(r => isOvRow(r, pSide)) : isOvRow(cur, ovSide) ? [cur] : [];
     if (ovRows.length) {
       if (sel === '.addbtn') { toast('These lines are only on the review branch: comment on them on GitHub after Push to the PR, or ask Claude with i'); return; }
-      const others = picked ? picked.filter(r => !r.hidden && !isOvRow(r, pSide) && (viewMode !== 'split' || rowHas(r, pSide))) : [];  // a hidden row is a PR line an accepted change replaced
-      if (others.length) { toast('A range cannot mix lines that are only on the review branch with the PR\'s own lines'); return; }
+      // A hidden row is a PR line an accepted change replaced; a row with nothing on the new side is not part of the range.
+      const others = picked ? picked.filter(r => !r.hidden && !isOvRow(r, pSide) && (viewMode === 'split' ? rowHas(r, pSide) : !!r.querySelector('.addbtn[data-side="RIGHT"]'))) : [];
+      // The PR's own lines may be in the range when they are lines of the same block (it leaves them as the PR has them).
+      if (others.some(r => !r.dataset.bchg)) { toast('A range cannot mix lines that are only on the review branch with lines outside their block'); return; }
+      if (others.length) { const all = picked.filter(r => ovRows.includes(r) || others.includes(r)); ovRows.length = 0; all.forEach(r => ovRows.push(r)); }
       if (sel === '.askbtn' && !picked) {
         // As on any line, i continues the conversation already open under it.
         const cmt = cur.nextElementSibling, chat = cmt && cmt.classList.contains('cmt') ? Array.from(cmt.querySelectorAll('.thread > .chat')).filter(c => !c.querySelector('[data-act="restore"]')).pop() : null;
