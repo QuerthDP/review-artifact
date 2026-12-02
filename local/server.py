@@ -385,12 +385,88 @@ def editor_env(action, target, msgfile=None):
     env['GIT_EDITOR'] = ('cp ' + shlex.quote(msgfile)) if msgfile else 'true'
     return env
 
+def block_at(lines, block, near):
+    """Where `block` starts in `lines`: of the places that hold it, the one nearest to line `near`. None when none does."""
+    k = len(block); hits = [i for i in range(len(lines) - k + 1) if lines[i:i + k] == block] if k else []
+    return min(hits, key=lambda h: abs(h + 1 - (near or 0))) if hits else None
+
 def replace_block(path, old, new, near):
     full = os.path.join(WT, path); lines = open(full).read().split('\n')
-    k = len(old); hits = [i for i in range(len(lines) - k + 1) if lines[i:i + k] == old] if k else []
-    if not hits: raise RuntimeError('the lines to change are no longer there')
-    i = min(hits, key=lambda h: abs(h + 1 - (near or 0)))
-    lines[i:i + k] = new; open(full, 'w').write('\n'.join(lines))
+    i = block_at(lines, old, near)
+    if i is None: raise RuntimeError('the lines to change are no longer there')
+    lines[i:i + len(old)] = new; open(full, 'w').write('\n'.join(lines))
+
+def wgitb(*a, input=None, env=None):
+    """git in the worktree, bytes in and out: file contents and commit messages pass through untouched."""
+    r = subprocess.run(('git',) + a, cwd=WT, capture_output=True, input=input, env=env)
+    if r.returncode: raise RuntimeError(f"git {' '.join(a[:3])}: {r.stderr.decode(errors='replace').strip()[-400:]}")
+    return r.stdout
+
+def name_of(sha, subject=None):
+    """A review-branch commit as the user knows it: the hash of the PR commit it stands for, when that is clear, and its subject."""
+    subject = subject if subject is not None else wgit('log', '-1', '--format=%s', sha).strip()
+    hits = [c['sha'] for c in REVIEW['data']['commits'] if c['subject'] == subject]
+    return f'{(hits[0] if len(hits) == 1 else sha)[:10]} "{subject}"'
+
+def rewrite_snapshots(ch, target):
+    """Applies a change whose lines later commits of the series edit again. Such a change cannot be folded in as a fixup:
+    replaying the later commits conflicts on those lines. Its doc says in `later` ([{commit, old, new}]) how the lines
+    read in each such commit before and after the change. Every commit from the change's own on is made again with its
+    own version of the file rewritten: the doc's old lines become its new ones, and from each commit `later` names on,
+    that entry's old lines become that entry's new ones (an entry without old lines: from there on the lines are gone
+    and nothing is replaced). The old lines must be there, nearest to the change's line as in replace_block; a commit
+    that already has the new ones is left as it is; anything else fails, naming the commit. Messages, authors, dates
+    and all other files are kept. The branch moves only once every commit is made."""
+    path = ch['path']; ser = [s for s, _ in series()]; at = ser.index(target)
+    variants = {}
+    for e in ch['later']:
+        s = target_of(e['commit'])[0]
+        if s not in ser[at + 1:]: raise RuntimeError(f"`later` names {str(e.get('commit'))[:10]}, which does not come after the change's own commit")
+        variants[s] = e
+    parent = wgit('rev-parse', f'{target}^').strip(); pair = ch; index = os.path.join(STATE, 'snapshot.index')
+    for n, s in enumerate(ser[at:]):
+        if wgit('rev-parse', f'{s}^@').split() != [ser[at + n - 1] if n else parent]: raise RuntimeError('the review branch is not a single line of commits')
+        pair = variants.get(s, pair); old, new = pair.get('old') or [], pair.get('new') or []
+        tree = wgit('rev-parse', f'{s}^{{tree}}').strip()
+        if old:
+            ent = wgit('ls-tree', s, '--', path).split()
+            if not ent: raise RuntimeError(f'{name_of(s)} has no {path}: it needs its own entry in `later`')
+            lines = wgitb('cat-file', 'blob', ent[2]).decode('utf-8', 'surrogateescape').split('\n')
+            near = pair.get('startLine') or pair.get('line') or ch.get('startLine') or ch.get('line')
+            i = block_at(lines, old, near)
+            if i is not None:
+                lines[i:i + len(old)] = new
+                blob = wgitb('hash-object', '-w', '--stdin', input='\n'.join(lines).encode('utf-8', 'surrogateescape')).decode().strip()
+                env = dict(os.environ, GIT_INDEX_FILE=index)
+                wgit('read-tree', tree, env=env); wgit('update-index', '--cacheinfo', f'{ent[0]},{blob},{path}', env=env); tree = wgit('write-tree', env=env).strip()
+            elif not new or block_at(lines, new, near) is None:
+                raise RuntimeError(f'{name_of(s)} edits these lines of {path} again: it has neither the old lines nor the new ones, so it needs its own entry in `later`')
+        head, _, message = wgitb('cat-file', 'commit', s).partition(b'\n\n')
+        who = dict(l.split(b' ', 1) for l in head.split(b'\n') if l.startswith((b'author ', b'committer ')))
+        am = re.match(rb'(.*?) ?<(.*)> (\d+ [-+]\d+)$', who[b'author']); cm = re.match(rb'.* (\d+ [-+]\d+)$', who[b'committer'])
+        txt = lambda b: b.decode('utf-8', 'surrogateescape')
+        env = dict(os.environ, GIT_AUTHOR_NAME=txt(am[1]), GIT_AUTHOR_EMAIL=txt(am[2]), GIT_AUTHOR_DATE=txt(am[3]), GIT_COMMITTER_DATE=txt(cm[1]))
+        parent = wgitb('commit-tree', tree, '-p', parent, input=message, env=env).decode().strip()
+    wgit('reset', '-q', '--hard', parent)
+
+def fold_conflict(ch, err):
+    """Why a change did not fold into its commit, when the reason is a later commit of the series: one that edits the
+    same lines again (the change's old lines are in its own commit but not in that one), or one that edits the lines
+    next to them (the rebase stopped). None for any other failure: then the change does not fit its own commit."""
+    path, old = ch['path'], ch.get('old') or []
+    target = target_of(ch['commit'])[0]; ser = series(); at = [s for s, _ in ser].index(target)
+    has = lambda s: block_at(wgit('show', f'{s}:{path}', check=False).split('\n'), old, None) is not None
+    if not has(target): return None
+    for s, subject in ser[at + 1:]:
+        if not has(s): return f'{name_of(s, subject)} edits the same lines of {path} again'
+    if not re.search(r'could not apply|conflict', err, re.I): return None
+    # The rebase stopped: the first later commit that no longer has the lines around the change is the one in the way.
+    lines = wgit('show', f'{target}:{path}', check=False).split('\n'); i = block_at(lines, old, ch.get('startLine') or ch.get('line'))
+    for w in (1, 2, 3):
+        around = lines[max(0, i - w):i + len(old) + w]
+        hit = next(((s, t) for s, t in ser[at + 1:] if block_at(wgit('show', f'{s}:{path}', check=False).split('\n'), around, None) is None), None)
+        if hit: return f'{name_of(*hit)} edits the lines next to them in {path}'
+    return f'a later commit edits the lines next to them in {path}'
 
 def keep_version():
     """Keeps the review branch as it is now as review/pr-<N>-v<k> (next free k) and returns that name."""
@@ -408,13 +484,14 @@ def apply_change(cid, ch):
         if ch['op'] == 'reword':
             msg = os.path.join(STATE, f'msg-{cid}.txt'); open(msg, 'w').write(ch.get('message', '').rstrip() + '\n')
         wgit('rebase', '-q', '-i', REVIEW['base'], env=editor_env(ch['op'], target, msg))
+    elif ch.get('later'): rewrite_snapshots(ch, target)
     else:
         replace_block(ch['path'], ch.get('old') or [], ch.get('new') or [], ch.get('startLine') or ch.get('line'))
         wgit('add', '--', ch['path'])
         wgit('commit', '-q', f'--fixup={target}')
         wgit('rebase', '-q', '-i', '--autosquash', '--empty=drop', REVIEW['base'], env=dict(os.environ, GIT_SEQUENCE_EDITOR='true', GIT_EDITOR='true'))
     new_commit = next((s for s, t in series() if t == (ch.get('message', '').split('\n')[0] if ch.get('op') == 'reword' else REVIEW['data']['commits'][idx]['subject'])), None)
-    data = {'applied': True, 'status': 'accepted', 'branch': BRANCH, 'error': DEL}
+    data = {'applied': True, 'status': 'accepted', 'branch': BRANCH, 'error': DEL, 'conflict': DEL}
     if new_commit and ch.get('op') != 'drop': data['newCommit'] = new_commit
     return data
 
@@ -478,8 +555,15 @@ def accept_change(cid):
     except Exception as e:
         wgit('rebase', '--abort', check=False)
         if keep: wgit('reset', '-q', '--hard', keep, check=False)
-        commit_writes([{'op': 'update', 'col': 'changes', 'id': cid, 'data': {'status': 'failed', 'error': str(e)[:300]}}])
+        # A later commit editing the same lines, or the ones next to them, is nothing the viewer did wrong: Claude is asked
+        # to say how those lines must read in the later commits (`later`) and to apply the change again.
+        why = None
+        if keep and ch.get('path') and not ch.get('later'):
+            try: why = fold_conflict(ch, str(e))
+            except Exception as e2: log('fold conflict check failed', cid, e2)
+        commit_writes([{'op': 'update', 'col': 'changes', 'id': cid, 'data': {'status': 'failed', 'error': (why + ', so it does not fold into its commit alone.') if why else str(e)[:300], 'conflict': True if why else DEL}}])
         log('accept failed', cid, e)
+        if why: to_claude(None, f'[fold conflict {cid}] {why}')
 
 def revert_change(cid):
     """Undoes a change and every other change of its request (same thread) as if they had never been accepted: resets the
@@ -527,7 +611,7 @@ def reanchor(was):
     is known by its subject alone, as long as the clone still has it."""
     have = {c['sha'] for c in REVIEW['data']['commits']}
     with lock: docs = json.loads(json.dumps(DB['docs']))
-    gone = {d['commit'] for col in COLS for d in docs[col].values() if d.get('commit') and d['commit'] not in have}
+    gone = {x for col in COLS for d in docs[col].values() for x in [d.get('commit')] + [e.get('commit') for e in d.get('later') or []] if x and x not in have}
     if not gone: return
     was = was + [{'sha': s, 'subject': git('log', '-1', '--format=%s', s, check=False).strip(), 'files': []} for s in sorted(gone - {c['sha'] for c in was})]
     tmp = tempfile.mkdtemp(prefix='reanchor-', dir=STATE)
@@ -545,8 +629,17 @@ def in_head(ch):
     tidy = lambda t: '\n'.join(x.rstrip() for x in (t or '').strip().split('\n'))
     if ch.get('op') == 'reword': return any(tidy('\n\n'.join(x for x in (c.get('subject'), c.get('body')) if x)) == tidy(ch.get('message')) for c in commits)
     if ch.get('op') == 'drop': return not any(c['sha'] == ch.get('commit') for c in commits)
-    text = git('show', f"{REVIEW['reviewVersion']}:{ch['path']}", check=False).split('\n')
-    near = ch.get('startLine') or ch.get('line') or 0
+    # A change carried through later commits shows in the head as its last variant; when the lines are gone from some
+    # commit on, as the variant before that, in the commit before it.
+    rev, pair = REVIEW['reviewVersion'], ch
+    for e in ch.get('later') or []:
+        if not e.get('old'):
+            if any(c['sha'] == e.get('commit') for c in commits): rev = e['commit'] + '^'
+            break
+        pair = e
+    text = git('show', f"{rev}:{ch['path']}", check=False).split('\n')
+    near = pair.get('startLine') or pair.get('line') or ch.get('startLine') or ch.get('line') or 0
+    ch = pair
     def at(block):
         hits = [i for i in range(len(text) - len(block) + 1) if text[i:i + len(block)] == block] if block else []
         return min((abs(i + 1 - near) for i in hits), default=None)

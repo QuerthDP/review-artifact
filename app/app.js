@@ -611,7 +611,7 @@
         if (!await writeChange(ch.id, { status: 'accepted', decidedAt: at, commentId: cid, error: null })) return;
         dismissOrigin(ch); toast('Accepted; suggestion queued'); syncGitHub(Object.assign({ id: cid }, doc), 'new comment'); return;
       }
-      if (!await writeChange(ch.id, { status: 'accepted', applied: false, decidedAt: at, error: null })) return;
+      if (!await writeChange(ch.id, { status: 'accepted', applied: false, decidedAt: at, error: null, conflict: null })) return;
       dismissOrigin(ch); toast(byHand(ch) ? 'Applying your edit again' : 'Accepted');
       sendAccept(ch, el);
     } finally { chgBusy.delete(ch.id); }
@@ -657,8 +657,10 @@
     const acts = st === 'proposed' || st === 'failed' ? (revising ? '<button class="btn small" data-act="withdrawrevchg">Withdraw request</button>' + dec : revEd || redoEd ? '' : (isDescChg(ch) && !PR_BODY_APPLY ? '' : acc) + copy + rev + dec) : st === 'declined' ? '<button class="btn small" data-act="restorechg">Restore</button>' : st === 'stale' ? dec : nr ? '<button class="btn small" data-act="revert" title="Undo ' + (nr > 1 ? 'these ' + nr + ' changes of one request' : 'it') + ' on the review branch, as if never accepted">Revert' + (nr > 1 ? ' all ' + nr : '') + '</button>' : '';
     const toggle = fold ? '<button class="btn small" data-act="expand">' + (folded ? 'Show change' : 'Hide change') + '</button>' : '';
     const wait = st === 'accepting' ? '<div class="pending">Waiting for Claude' + WAIT_DOTS + (ch.shellThreadId || !ch.notifyError ? '' : ' (not notified: tell Claude in chat to apply accepted changes)') + '</div>' : '';
-    // A failed fold of the viewer's edit says so plainly, with the server's reason; the text stays on the card.
-    const err = st === 'failed' && mine ? '<div class="note chgerr"><b>Not applied.</b> The review branch could not take this edit: ' + md(String(ch.error || 'no reason given').replace(/[.\s]*$/, '.')) + ' Your text is kept below: Edit again reopens it, Retry applies it as it is.</div>' : st === 'failed' && ch.error ? '<div class="note chgerr">' + md(ch.error) + '</div>' : st === 'accepted' && ch.revertError ? '<div class="note chgerr">Revert failed: ' + md(ch.revertError) + '</div>' : '';
+    // A failed fold says so plainly, with the server's reason. A later commit editing the same lines is a conflict Claude
+    // is asked about by the server: it works out how the later commits must read and applies the change again.
+    const asked = ch.conflict ? ' Claude was asked to carry it through the later commits and will apply it again' + (mine ? '; your lines stay as you wrote them.' : '.') : '';
+    const err = st === 'failed' && mine ? '<div class="note chgerr"><b>Not applied.</b> The review branch could not take this edit: ' + md(String(ch.error || 'no reason given').replace(/[.\s]*$/, '.')) + (asked || ' Your text is kept below: Edit again reopens it, Retry applies it as it is.') + '</div>' : st === 'failed' && ch.error ? '<div class="note chgerr">' + md(ch.error) + asked + '</div>' : st === 'accepted' && ch.revertError ? '<div class="note chgerr">Revert failed: ' + md(ch.revertError) + '</div>' : '';
     const msgs = (ch.discussion || []).map(m => '<div class="msg-row ' + m.role + '"><span class="who">' + (m.role === 'claude' ? 'Claude' : 'You') + '</span><div class="body">' + md(m.text) + '</div></div>').join('');
     const revWait = revising ? '<div class="pending">Waiting for Claude to revise it' + WAIT_DOTS + (ch.notifyError ? ' (not notified: tell Claude in chat to pick up change revision requests)' : '') + '</div>' : '';
     const disc = msgs || revWait ? '<div class="discussion">' + msgs + revWait + '</div>' : '';
@@ -693,9 +695,24 @@
     el.innerHTML = acc.length + ' accepted change' + (acc.length > 1 ? 's' : '') + ' on <code>' + esc(last.branch || 'the review branch') + '</code>, not on the PR yet' + (last.compareUrl ? ' · <a href="' + esc(last.compareUrl) + '" target="_blank" rel="noopener">Compare</a>' : '') + (acc.some(x => x.applied === false) ? ' · applying ' + acc.filter(x => x.applied === false).length + '…' : ' · <b>Push to the PR</b> when you approve');
   }
 
+  // A change whose lines later commits edit again says in `later` ([{commit, old, new}]) how they read in each such commit
+  // before and after it; the server rewrites those commits too. On a commit after the change's own, this is the variant
+  // in force there, placed where that commit's file has its old lines, as an accepted change of that commit (drawn like
+  // one, without the line buttons: it is asked about and edited on the change's own commit). Null when there is none.
+  function variantAt(x, ci, f) {
+    if (x.status !== 'accepted' || !x.path || x.path !== f.path || !(x.later || []).length || !f.text) return null;
+    const at = COMMITS.findIndex(c => c.sha === x.commit); if (at < 0 || at >= ci) return null;
+    let pair = x, best = at; x.later.forEach(e => { const k = COMMITS.findIndex(c => c.sha === e.commit); if (k > best && k <= ci) { best = k; pair = e; } });
+    const old = pair.old || [], near = pair.startLine || pair.line || x.startLine || x.line || 0; if (!old.length) return null;
+    let hit = -1; for (let i = 0; i + old.length <= f.text.length; i++) if (old.every((s, k) => f.text[i + k] === s) && (hit < 0 || Math.abs(i + 1 - near) < Math.abs(hit + 1 - near))) hit = i;
+    if (hit < 0) return null;
+    return { id: x.id + '@' + ci, variant: 'From the change accepted on commit ' + (at + 1) + ', as this commit gets it', commit: COMMITS[ci].sha, path: x.path, startLine: old.length > 1 ? hit + 1 : null, line: hit + old.length, side: 'RIGHT', old, new: pair.new || [], status: 'accepted', decidedAt: x.decidedAt, at: x.at };
+  }
   // ---------- editing the code yourself ----------
   const fileOf = (sha, path) => { const c = COMMITS.find(c => c.sha === sha); return (c && c.files.find(f => f.path === path)) || null; };
-  const liveOvs = (sha, path) => Object.values(changes).filter(x => (x.status === 'accepted' || x.status === 'accepting') && x.commit === sha && x.path === path && x.line && (x.side || 'RIGHT') === 'RIGHT');
+  // What the review branch has in place of a commit's own lines of a file: the accepted changes of that commit and the
+  // variants of changes carried over from earlier commits.
+  const liveOvs = (sha, path) => { const ci = COMMITS.findIndex(c => c.sha === sha), f = fileOf(sha, path); return Object.values(changes).filter(x => (x.status === 'accepted' || x.status === 'accepting') && x.commit === sha && x.path === path && x.line && (x.side || 'RIGHT') === 'RIGHT').concat(f ? Object.values(changes).map(x => variantAt(x, ci, f)).filter(Boolean) : []); };
   const sameLines = (a, b) => a.length === b.length && a.every((s, i) => s === b[i]);
   const countBlock = (text, block) => { let n = 0; for (let i = 0; i + block.length <= text.length; i++) if (block.every((s, k) => text[i + k] === s)) n++; return n; };
   // A commit's message as it is on the review branch: the latest accepted rewording, else the PR's.
@@ -810,7 +827,8 @@
       const nw = text === '' ? [] : text.split('\n');
       if (redo) {
         if (sameLines(nw, redo.old || [])) { toast('That is what the lines already say; discard the edit instead'); return; }
-        data = { new: nw };
+        // What Claude worked out for the later commits belonged to the old text.
+        data = { new: nw, later: null };
       } else {
         const cur = editOrig(a); if (!cur) { toast('These lines changed under the editor; your text is kept as a draft'); return; }
         if (sameLines(nw, cur)) { done(); toast('Nothing changed'); return; }
@@ -821,7 +839,7 @@
         if (x) { data.onChange = x.id; data.newEnd = a.newEnd; }
       }
     }
-    Object.assign(data, { status: 'accepted', applied: false, autoApplied: true, decidedAt: at, error: null }, redo ? {} : { reason: 'Edited by hand', author: VIEWER, at });
+    Object.assign(data, { status: 'accepted', applied: false, autoApplied: true, decidedAt: at, error: null, conflict: null }, redo ? {} : { reason: 'Edited by hand', author: VIEWER, at });
     const id = a.redo || 'edit_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
     editBusy.add(key);
     try {
@@ -996,7 +1014,8 @@
       const fileComments = byCommit(c.sha).filter(x => x.path === f.path && x.line && !isReply(x));
       const anchored = new Set(), anchoredChg = new Set(), fileChanges = changesAt(c.sha, f.path, null).filter(x => !asComment(x));
       // Accepted changes (and, faded, those being accepted) on the viewer's PR: the replaced lines struck in amber, the new ones drawn after them.
-      const ovs = PR_MINE ? fileChanges.filter(x => x.status === 'accepted' || x.status === 'accepting') : [];
+      // A change carried through the later commits that edit its lines again (`later`) shows on each of them too, as the lines that commit gets.
+      const ovs = PR_MINE ? fileChanges.filter(x => x.status === 'accepted' || x.status === 'accepting').concat(Object.values(changes).map(x => variantAt(x, current, f)).filter(Boolean)) : [];
       const cols = split ? 4 : 3;
       const cellNum = (side, line, cls) => '<td class="num ' + cls + '">' + (line != null ? '<span class="lbtns"><button class="addbtn" data-side="' + side + '" data-line="' + line + '" title="Queue a GitHub comment on this line" aria-label="Queue a GitHub comment on this line">+</button>' + (side === 'RIGHT' ? '<button class="modbtn" title="Ask Claude to change this line" aria-label="Ask Claude to change this line">✎</button>' + (CAN_EDIT ? '<button class="editbtn" title="Edit this line yourself" aria-label="Edit this line yourself">✏︎</button>' : '') : '') + '<button class="askbtn" title="Ask Claude about this line" aria-label="Ask Claude about this line">?</button></span>' + line : '') + '</td>';
       const lang = langOf(f.path);
@@ -1009,7 +1028,7 @@
       const ovRow = (x, s, i) => {
         const tr = document.createElement('tr'), pv = x.status === 'accepting'; tr.className = 'ovnew' + (pv ? ' prev' : ' done');
         // An accepted change is drawn as the plain new version, numbered from the first line it replaces; only a change still being accepted is marked as a preview.
-        const g = pv ? '<td class="num ovg"><span class="ovmark">preview</span></td>' : '<td class="num a"><span class="lbtns"><button class="modbtn" title="Ask Claude to change this line" aria-label="Ask Claude to change this line">✎</button>' + (CAN_EDIT ? '<button class="editbtn" title="Edit this line yourself" aria-label="Edit this line yourself">✏︎</button>' : '') + '<button class="askbtn" title="Ask Claude about this line" aria-label="Ask Claude about this line">?</button></span>' + ((x.startLine || x.line) + i) + '</td>', code = '<td class="code ' + (pv ? 'ovn' : 'a') + (split ? ' r' : '') + '"><span class="marker">+</span>' + hl(s, lang) + '</td>';
+        const g = pv ? '<td class="num ovg"><span class="ovmark">preview</span></td>' : x.variant ? '<td class="num a" title="' + esc(x.variant) + '">' + ((x.startLine || x.line) + i) + '</td>' : '<td class="num a"><span class="lbtns"><button class="modbtn" title="Ask Claude to change this line" aria-label="Ask Claude to change this line">✎</button>' + (CAN_EDIT ? '<button class="editbtn" title="Edit this line yourself" aria-label="Edit this line yourself">✏︎</button>' : '') + '<button class="askbtn" title="Ask Claude about this line" aria-label="Ask Claude about this line">?</button></span>' + ((x.startLine || x.line) + i) + '</td>', code = '<td class="code ' + (pv ? 'ovn' : 'a') + (split ? ' r' : '') + '"><span class="marker">+</span>' + hl(s, lang) + '</td>';
         tr.innerHTML = split ? emptyPair(true) + g + code : (pv ? '<td class="num left ovg"></td>' : '<td class="num left a"></td>') + g + code;
         // Its own id (by change and line) lets the cursor stop on it; the change keeps its PR anchor for comments.
         tr.dataset.chg = x.id; tr.dataset.nl = s; tr.dataset.ovi = i; if (!pv) tr.id = 'ov-' + x.id + '-' + i;
@@ -1111,7 +1130,10 @@
       function gap(gi, from, to, delta, header) {
         const size = text ? to - from + 1 : 0;
         const st = (expanded[xkey] && expanded[xkey][gi]) || { top: 0, bot: 0 };
-        const top = Math.min(st.top, size), bot = Math.min(st.bot, size - top);
+        let top = Math.min(st.top, size), bot = Math.min(st.bot, size - top);
+        // Lines of an accepted change that reach from a hunk into the gap are shown with it: its new lines hang under its last line.
+        if (size) ovs.forEach(x => { const s = x.startLine || x.line, e = x.line; if (e < from || s > to) return; if (s <= from) top = Math.max(top, Math.min(e, to) - from + 1); else if (e >= to) bot = Math.max(bot, to - s + 1); });
+        top = Math.min(top, size); bot = Math.min(bot, size - top);
         for (let n = from; n < from + top; n++) ctxRow(n, delta);
         const hidden = size - top - bot;
         if (hidden > 0 || header) {
@@ -1676,6 +1698,7 @@
       }
       clearSel(); if (sel === '.editbtn') editOverlay(changes[ovRows[0].dataset.chg], ovRows); else askOverlay(changes[ovRows[0].dataset.chg], ovRows, sel === '.modbtn' ? 'modify' : undefined); return;
     }
+    if (cur && cur.dataset && String(cur.dataset.chg || '').includes('@') && (cur.matches('tr.ovnew') || ovSide === 'RIGHT')) { toast('These lines come from a change accepted on an earlier commit: comment on, ask about or edit them there'); return; }
     if (!cur || !cur.matches('tr.line')) { toast('Select a line first (j / l)'); return; }
     const rows = picked, rangeSide = rows && viewMode === 'split' ? (selSide || effSide(cur) || 'RIGHT') : null;
     const row = rows ? (rangeSide ? rows.filter(x => rowHas(x, rangeSide)).pop() || rows[rows.length - 1] : rows[rows.length - 1]) : cur;

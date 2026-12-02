@@ -16,7 +16,8 @@ still has is left alone. For the others, in order:
 5. the commit at the old commit's place in the series, among the commits that change something.
 
 A whole-commit change (reword, drop) moves only by rule 2: without its commit it has nothing to apply to. The first
-hash a doc was anchored to stays in `staleCommit`."""
+hash a doc was anchored to stays in `staleCommit`. The later commits a change names in `later` (the commits that edit
+its lines again, each with its own old and new lines) move by rule 2 as well."""
 import json, sys
 
 
@@ -105,13 +106,20 @@ def place(doc, old, new):
 
 def plan(old, new, docs):
     have = {c['sha'] for c in new}; writes = []
+    def same(sha):  # the one commit of the new series with that old commit's subject
+        was = next((c for c in old if c['sha'] == sha), None)
+        hit = [c for c in new if was and c.get('subject') == was.get('subject')]
+        return hit[0]['sha'] if len(hit) == 1 else sha
     for col, items in docs.items():
         for did, doc in (items or {}).items():
-            if not doc.get('commit') or doc['commit'] in have: continue
-            to = place(doc, old, new)
-            if not to: continue
-            to['staleCommit'] = doc.get('staleCommit') or doc['commit']
-            writes.append({'op': 'update', 'col': col, 'id': did, 'data': to})
+            to = {}
+            if doc.get('commit') and doc['commit'] not in have:
+                to = place(doc, old, new) or {}
+                if to: to['staleCommit'] = doc.get('staleCommit') or doc['commit']
+            later = doc.get('later') or []
+            moved = [dict(e, commit=e['commit'] if e.get('commit') in have else same(e.get('commit'))) for e in later]
+            if moved != later: to['later'] = moved
+            if to: writes.append({'op': 'update', 'col': col, 'id': did, 'data': to})
     return writes
 
 

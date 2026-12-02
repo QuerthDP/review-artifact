@@ -6,7 +6,9 @@
   store.py [--port 8765] delete <collection> <id>
   store.py [--port 8765] batch <json | @file>                         [{op, collection, doc_id, data}], as seeds.py writes them
   store.py [--port 8765] apply <change id>...                          accepts written changes the user asked for (autoApplied),
-                                                                      in order, as the page's Accept does: onto review/pr-<N>
+                                                                      in order, as the page's Accept does: onto review/pr-<N>;
+                                                                      waits for each and prints "applied <id>" or
+                                                                      "failed <id>: <reason>" (exit 1 after the first failure)
   store.py [--port 8765] next [--wait 540]                            the page's next requests to Claude, one JSON line each;
                                                                       "idle" after the wait, "server stopped" (exit 3) once it is gone
   store.py [--port 8765] wait                                          blocks, taking nothing, until the page has sent requests:
@@ -59,9 +61,17 @@ elif cmd == 'apply':
     for i in a[1:]:
         if i in descs: print('skipping', i, '(a PR description change waits for the user\'s Accept)'); continue
         at = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime())
-        r = call('db', {'op': 'update', 'col': 'changes', 'id': i, 'data': {'status': 'accepted', 'applied': False, 'autoApplied': True, 'decidedAt': at, 'error': {'__delete__': True}}})
+        r = call('db', {'op': 'update', 'col': 'changes', 'id': i, 'data': {'status': 'accepted', 'applied': False, 'autoApplied': True, 'decidedAt': at, 'error': {'__delete__': True}, 'conflict': {'__delete__': True}}})
         if not all(r['ok']): sys.exit(f'{i}: version conflict')
-        call('claude', {'threadId': None, 'text': f'[accept change {i}] applied at the user\'s request'}); print('applying', i)
+        call('claude', {'threadId': None, 'text': f'[accept change {i}] applied at the user\'s request'})
+        # The server folds it in at once; the changes after it build on the result, so wait for it.
+        end = time.time() + 180
+        while True:
+            d = call('db?since=-1')['docs']['changes'].get(i) or {}
+            if d.get('applied') is True: print('applied', i); break
+            if d.get('status') != 'accepted': sys.exit(f"failed {i}: {d.get('error') or d.get('status')}")
+            if time.time() > end: sys.exit(f'{i}: still applying after 3 minutes; see the server log')
+            time.sleep(0.5)
 elif cmd == 'batch':
     r = call('db', {'op': 'batch', 'writes': arg(a[1])}); print(sum(r['ok']), 'of', len(r['ok']), 'writes applied')
 else: sys.exit(__doc__)
