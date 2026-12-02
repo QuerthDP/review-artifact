@@ -180,11 +180,12 @@
   async function sendQuestion(anchor, text, el) {
     if (sending) return; sending = true;
     const id = 'q_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
-    const t = { id, kind: anchor.kind || 'question', commit: anchor.commit, path: anchor.path || null, line: anchor.line || null, startLine: anchor.startLine || null, side: anchor.side || null, about: anchor.about || null, draft: anchor.draft || null, target: anchor.target || null, replyToConv: anchor.replyToConv || null, convAuthor: anchor.convAuthor || null, onChange: anchor.onChange || null, newLine: anchor.newLine || null, newStart: anchor.newStart != null ? anchor.newStart : null, newEnd: anchor.newEnd != null ? anchor.newEnd : null, status: 'asked', messages: [{ role: 'user', text, at: new Date().toISOString() }], createdAt: new Date().toISOString() };
+    const t = { id, kind: anchor.kind || 'question', commit: anchor.commit, path: anchor.path || null, line: anchor.line || null, startLine: anchor.startLine || null, side: anchor.side || null, about: anchor.about || null, draft: anchor.draft || null, target: anchor.target || null, replyToConv: anchor.replyToConv || null, convAuthor: anchor.convAuthor || null, onChange: anchor.onChange || null, ovSpan: anchor.ovSpan || null, newLine: anchor.newLine || null, newStart: anchor.newStart != null ? anchor.newStart : null, newEnd: anchor.newEnd != null ? anchor.newEnd : null, status: 'asked', messages: [{ role: 'user', text, at: new Date().toISOString() }], createdAt: new Date().toISOString() };
     const aboutNote = (anchor.target === 'description' ? '\n\n(change the PR description: propose the new text as one change doc with op "description", not a commit change)' : '')
       + (anchor.aboutText ? '\n\n(about the comment: "' + anchor.aboutText.replace(/\s+/g, ' ').trim().slice(0, 300) + '")' : '')
       + (anchor.draft === 'reply' ? '\n\n(draft a reply: propose it as a Claude comment doc replying to ' + (anchor.replyToConv ? 'PR conversation comment ' + anchor.replyToConv : 'reviewer thread ' + anchor.about) + ')' : '')
-      + (anchor.onChange ? '\n\n(on ' + (anchor.newEnd != null && anchor.newEnd > anchor.newStart ? 'lines ' + (anchor.newStart + 1) + '-' + (anchor.newEnd + 1) : anchor.newStart != null ? 'line ' + (anchor.newStart + 1) : 'a line') + ' of the new lines accepted change ' + anchor.onChange + ' wrote, only on the review branch: "' + String(anchor.newLine || '').trim().slice(0, 600) + '")' : '');
+      + (anchor.onChange && anchor.ovSpan > 1 ? '\n\n(on ' + anchor.ovSpan + ' consecutive lines that are only on the review branch, written by several accepted changes; the last of them is line ' + (anchor.newEnd + 1) + ' of the new lines accepted change ' + anchor.onChange + ' wrote: "' + String(anchor.newLine || '').trim().slice(0, 1200) + '")'
+      : anchor.onChange ? '\n\n(on ' + (anchor.newEnd != null && anchor.newEnd > anchor.newStart ? 'lines ' + (anchor.newStart + 1) + '-' + (anchor.newEnd + 1) : anchor.newStart != null ? 'line ' + (anchor.newStart + 1) : 'a line') + ' of the new lines accepted change ' + anchor.onChange + ' wrote, only on the review branch: "' + String(anchor.newLine || '').trim().slice(0, 600) + '")' : '');
     const shellThreadId = await notifyClaude(t, text + aboutNote, el, t.kind === 'modify' ? 'modify request' : t.kind === 'feedback' ? 'feedback request' : 'page question');
     const ok = await writeThread(id, Object.assign({}, t, { shellThreadId, notifyError: shellThreadId ? null : notifyErr }), true);
     sending = false;
@@ -236,17 +237,24 @@
   // A line an accepted change wrote exists only on the review branch: ? and ✎ (and i / m) on it ask Claude about exactly
   // that line, or a range of that change's lines, anchored at the change and the indexes of its new lines.
   const isOvRow = (r, side) => !!r && !!r.dataset && !!r.dataset.chg && !!changes[r.dataset.chg] && (r.matches('tr.ovnew.done') || (r.classList.contains('ovfill') && side === 'RIGHT'));
-  function askOverlay(x, rows, kind) {
-    const rs = rows.slice().sort((a, b) => +a.dataset.ovi - +b.dataset.ovi), lo = +rs[0].dataset.ovi, hi = +rs[rs.length - 1].dataset.ovi;
-    askAbout({ commit: x.commit, commitIdx: current, path: x.path, line: x.line, startLine: x.startLine || null, side: 'RIGHT', kind, onChange: x.id, newStart: lo, newEnd: hi, newLine: rs.map(r => r.dataset.nl).join('\n') });
+  // The anchor of a run of such lines. Lines one change wrote, standing together, are named by their indexes in its new
+  // lines (newStart..newEnd). Any other run of a block (lines of several changes accepted on top of one another) is
+  // named by its last line and its length: onChange and newEnd are that line's, ovSpan counts the lines. Null when the
+  // rows do not stand together in one block.
+  function ovAnchor(rows) {
+    const rs = rows.slice().sort((a, b) => a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1), last = rs[rs.length - 1], x = changes[last.dataset.chg];
+    const b = x ? liveBlock(x.commit, x.path, x.id) : null, at = rs.map(r => b ? ovIndex(b, r.dataset.chg, +r.dataset.ovi, true) : -1);
+    if (at.some((k, n) => k < 0 || (n && k !== at[n - 1] + 1))) return null;
+    const one = rs.every((r, n) => r.dataset.chg === last.dataset.chg && (!n || +r.dataset.ovi === +rs[n - 1].dataset.ovi + 1));
+    return { commit: x.commit, commitIdx: current, path: x.path, line: x.line, startLine: x.startLine || null, side: 'RIGHT', onChange: x.id, newStart: +(one ? rs[0] : last).dataset.ovi, newEnd: +last.dataset.ovi, ovSpan: one ? null : rs.length, newLine: rs.map(r => r.dataset.nl).join('\n') };
   }
-  // Shift+click on an overlay line's button: the range from the cursor's line, when both are new lines of the same change.
+  const ovMixed = () => toast('These lines do not stand together in one block of accepted changes: pick a range without the PR\'s own lines between them');
+  function askOverlay(rows, kind) { const a = ovAnchor(rows); if (!a) { ovMixed(); return; } askAbout(Object.assign(a, { kind })); }
+  // Shift+click on an overlay line's button: the range from the cursor's line, when both are lines accepted changes wrote.
   function ovRangeTo(tr) {
-    const cur = lineOf(current_()); if (!isOvRow(cur, 'RIGHT') || cur.dataset.chg !== tr.dataset.chg || cur === tr) return null;
+    const cur = lineOf(current_()); if (!isOvRow(cur, 'RIGHT') || cur === tr) return null;
     const all = Array.from(tr.closest('tbody').querySelectorAll('tr')).filter(r => isOvRow(r, 'RIGHT')), i = all.indexOf(cur), k = all.indexOf(tr);
-    const rows = i < 0 || k < 0 ? null : all.slice(Math.min(i, k), Math.max(i, k) + 1);
-    // Lines of the same change, with none of another change (one accepted on top of it) between them.
-    return rows && rows.every((r, n) => r.dataset.chg === tr.dataset.chg && (!n || +r.dataset.ovi === +rows[n - 1].dataset.ovi + 1)) ? rows : null;
+    return i < 0 || k < 0 ? null : all.slice(Math.min(i, k), Math.max(i, k) + 1);
   }
   function askAbout(anchor) { openAsk = anchor; openComposer = null; editing = null; renderAll(); setTimeout(() => { const t = document.getElementById('ask-ta'); if (t) t.scrollIntoView({ block: 'center' }); }, 0); }
   let comments = {};           // id -> doc
@@ -263,7 +271,7 @@
   // on the new lines of an accepted change, {commit, commitIdx, op: 'reword'} on a commit message, or {redo: <change id>}
   // on the viewer's own edit that is not on the review branch (failed, reverted).
   let openEdit = null;
-  const editKey = a => 'e|' + [a.commit, a.path || '', a.startLine || '', a.line || '', a.op || '', a.onChange ? '~' + a.onChange + ':' + a.newStart + '-' + a.newEnd : '', a.redo ? '@' + a.redo : ''].join('|');
+  const editKey = a => 'e|' + [a.commit, a.path || '', a.startLine || '', a.line || '', a.op || '', a.onChange ? '~' + a.onChange + ':' + a.newStart + '-' + a.newEnd + (a.ovSpan ? 'x' + a.ovSpan : '') : '', a.redo ? '@' + a.redo : ''].join('|');
   const expanded = {}; // "<sha>:<path>" -> { gapIndex: { top, bot } } lines revealed around each hunk gap
   let viewMode = (function () { const v = lsGet('viewmode'); return v === 'unified' ? 'unified' : 'split'; })();
 
@@ -320,7 +328,7 @@
   function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
   function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
   // Unsent text and open composers survive a page reload; a draft goes away when it is sent or cancelled.
-  const draftKey = a => [a.kind || '', a.commit, a.path || '', a.line || '', a.side || '', a.replyTo || '', a.replyToConv || ''].join('|') + (a.about ? '|@' + a.about : '') + (a.draft ? '|' + a.draft : '') + (a.onChange ? '|~' + a.onChange + ':' + a.newStart + '-' + a.newEnd : '');
+  const draftKey = a => [a.kind || '', a.commit, a.path || '', a.line || '', a.side || '', a.replyTo || '', a.replyToConv || ''].join('|') + (a.about ? '|@' + a.about : '') + (a.draft ? '|' + a.draft : '') + (a.onChange ? '|~' + a.onChange + ':' + a.newStart + '-' + a.newEnd + (a.ovSpan ? 'x' + a.ovSpan : '') : '');
   let drafts = {}; try { drafts = JSON.parse(lsGet('drafts') || '{}') || {}; } catch (e) {}
   const taKey = ta => ta.dataset.draft || ta.id;
   // Each comment or question draft remembers where its composer was, so the queue can reopen it after Esc.
@@ -781,16 +789,19 @@
   // The lines an edit starts from, as they are on the review branch now: the commit's own lines, the picked new lines
   // of an accepted change, the commit message, or the text of the edit being redone. Null when they cannot be told
   // exactly (no file text, or an accepted change covers some of the lines).
+  // Where the lines of an overlay anchor stand in their block now: {b, p, n}. Null when a change accepted since replaced
+  // some of them, so they no longer stand together.
+  function ovRun(a) {
+    const x = changes[a.onChange], b = x && x.status === 'accepted' ? liveBlock(a.commit, a.path, x.id) : null; if (!b) return null;
+    if (a.ovSpan > 1) { const e = ovIndex(b, x.id, a.newEnd, true), p = e - a.ovSpan + 1; return e < 0 || p < 0 ? null : { b, p, n: a.ovSpan }; }
+    const p = ovIndex(b, x.id, a.newStart, true); if (p < 0) return null;
+    for (let k = a.newStart; k <= a.newEnd; k++) if (ovIndex(b, x.id, k, true) !== p + k - a.newStart) return null;
+    return { b, p, n: a.newEnd - a.newStart + 1 };
+  }
   function editOrig(a) {
     if (a.redo) { const ch = changes[a.redo]; return !ch ? null : ch.op === 'reword' ? String(ch.message || '').split('\n') : (ch.new || []).slice(); }
     if (a.op === 'reword') return curMessage(a.commit).split('\n');
-    if (a.onChange) {
-      // The picked lines must still stand together in their block: a change accepted since may have replaced some.
-      const x = changes[a.onChange], b = x && x.status === 'accepted' ? liveBlock(a.commit, a.path, x.id) : null, p = b ? ovIndex(b, x.id, a.newStart, true) : -1;
-      if (p < 0) return null;
-      for (let k = a.newStart; k <= a.newEnd; k++) if (ovIndex(b, x.id, k, true) !== p + k - a.newStart) return null;
-      return b.new.slice(p, p + a.newEnd - a.newStart + 1);
-    }
+    if (a.onChange) { const r = ovRun(a); return r ? r.b.new.slice(r.p, r.p + r.n) : null; }
     const f = fileOf(a.commit, a.path), from = a.startLine || a.line;
     if (!f || !f.text || !a.line || a.line > f.text.length || liveOvs(a.commit, a.path).some(x => (x.startLine || x.line) <= a.line && x.line >= from)) return null;
     return f.text.slice(from - 1, a.line);
@@ -818,10 +829,7 @@
     openEdit = a; openComposer = null; openAsk = null; editing = null; renderAll();
     setTimeout(() => { const t = document.getElementById('edit-ta'); if (t) { t.scrollIntoView({ block: 'center' }); t.focus(); } }, 0);
   }
-  function editOverlay(x, rows) {
-    const rs = rows.slice().sort((a, b) => +a.dataset.ovi - +b.dataset.ovi);
-    editCode({ commit: x.commit, commitIdx: current, path: x.path, line: x.line, startLine: x.startLine || null, side: 'RIGHT', kind: 'edit', onChange: x.id, newStart: +rs[0].dataset.ovi, newEnd: +rs[rs.length - 1].dataset.ovi });
-  }
+  function editOverlay(rows) { const a = ovAnchor(rows); if (!a) { ovMixed(); return; } delete a.newLine; editCode(Object.assign(a, { kind: 'edit' })); }
   // The indentation Tab inserts: a tab where the file uses tabs, else the step its lines are most often indented by.
   function indentOf(a) {
     const f = a.path && fileOf(a.commit, a.path), ls = ((f && f.text) || []).filter(s => s.trim()).slice(0, 2000);
@@ -898,9 +906,9 @@
         if (sameLines(nw, cur)) { done(); toast('Nothing changed'); return; }
         const x = a.onChange ? changes[a.onChange] : null;
         // An edit of an accepted change's lines rewrites the block they stand in, as the review branch has it now.
-        const blk = x ? liveBlock(a.commit, a.path, x.id) : null, at = blk ? ovIndex(blk, x.id, a.newStart, true) : -1;
-        if (x && at < 0) { toast('These lines changed under the editor; your text is kept as a draft'); return; }
-        const b = x ? uniqueBlock(a.commit, a.path, blk.startLine || blk.line, blk.line, blk.new, blk.new.slice(0, at).concat(nw, blk.new.slice(at + cur.length)), x.id) : uniqueBlock(a.commit, a.path, a.startLine || a.line, a.line, cur, nw, null);
+        const run = x ? ovRun(a) : null, blk = run && run.b;
+        if (x && !run) { toast('These lines changed under the editor; your text is kept as a draft'); return; }
+        const b = x ? uniqueBlock(a.commit, a.path, blk.startLine || blk.line, blk.line, blk.new, blk.new.slice(0, run.p).concat(nw, blk.new.slice(run.p + run.n)), x.id) : uniqueBlock(a.commit, a.path, a.startLine || a.line, a.line, cur, nw, null);
         if (!b) { toast('These lines read the same in several places of the file: pick a wider range, so the edit cannot land on the wrong ones'); return; }
         data = { commit: a.commit, path: a.path, startLine: b.from === b.to ? null : b.from, line: b.to, side: 'RIGHT', old: b.old, new: b.new };
         if (x) { data.onChange = x.id; data.newEnd = a.newEnd; }
@@ -1103,7 +1111,7 @@
         // Its own id (by change and line) lets the cursor stop on it; the change keeps its PR anchor for comments.
         tr.dataset.chg = x.id; tr.dataset.nl = s; tr.dataset.ovi = i; if (!pv) tr.id = 'ov-' + x.id + '-' + i;
         // Its ? and ✎ ask about exactly this line (Shift+click: the range from the cursor's line of the same change).
-        tr.querySelectorAll('.askbtn, .modbtn, .editbtn').forEach(b => b.onclick = e => { const kind = b.classList.contains('modbtn') ? 'modify' : undefined; const rows = e && e.shiftKey ? ovRangeTo(tr) : null; if (b.classList.contains('editbtn')) editOverlay(x, rows || [tr]); else askOverlay(x, rows || [tr], kind); });
+        tr.querySelectorAll('.askbtn, .modbtn, .editbtn').forEach(b => b.onclick = e => { const kind = b.classList.contains('modbtn') ? 'modify' : undefined; const rows = e && e.shiftKey ? ovRangeTo(tr) : null; if (b.classList.contains('editbtn')) editOverlay(rows || [tr]); else askOverlay(rows || [tr], kind); });
         return tr;
       };
       // Conversations on the new lines of an accepted change hang under the exact line they were asked about.
@@ -1768,14 +1776,15 @@
     const ovRows = picked ? picked.filter(r => isOvRow(r, pSide)) : isOvRow(cur, ovSide) ? [cur] : [];
     if (ovRows.length) {
       if (sel === '.addbtn') { toast('These lines are only on the review branch: comment on them on GitHub after Push to the PR, or ask Claude with i'); return; }
-      const others = picked ? picked.filter(r => !isOvRow(r, pSide) && (viewMode !== 'split' || rowHas(r, pSide))) : [];
-      if (others.length || ovRows.some(r => r.dataset.chg !== ovRows[0].dataset.chg)) { toast('A range cannot mix the lines of an accepted change with other lines'); return; }
+      const others = picked ? picked.filter(r => !r.hidden && !isOvRow(r, pSide) && (viewMode !== 'split' || rowHas(r, pSide))) : [];  // a hidden row is a PR line an accepted change replaced
+      if (others.length) { toast('A range cannot mix lines that are only on the review branch with the PR\'s own lines'); return; }
       if (sel === '.askbtn' && !picked) {
         // As on any line, i continues the conversation already open under it.
         const cmt = cur.nextElementSibling, chat = cmt && cmt.classList.contains('cmt') ? Array.from(cmt.querySelectorAll('.thread > .chat')).filter(c => !c.querySelector('[data-act="restore"]')).pop() : null;
         const ta = chat && chat.querySelector('.followup textarea'); if (ta) { ta.scrollIntoView({ block: 'center' }); ta.focus(); return; }
       }
-      clearSel(); if (sel === '.editbtn') editOverlay(changes[ovRows[0].dataset.chg], ovRows); else askOverlay(changes[ovRows[0].dataset.chg], ovRows, sel === '.modbtn' ? 'modify' : undefined); return;
+      if (!ovAnchor(ovRows)) { ovMixed(); return; }
+      clearSel(); if (sel === '.editbtn') editOverlay(ovRows); else askOverlay(ovRows, sel === '.modbtn' ? 'modify' : undefined); return;
     }
     if (cur && cur.dataset && String(cur.dataset.chg || '').includes('@') && (cur.matches('tr.ovnew') || ovSide === 'RIGHT')) { toast('These lines come from a change accepted on an earlier commit: comment on, ask about or edit them there'); return; }
     if (!cur || !cur.matches('tr.line')) { toast('Select a line first (j / l)'); return; }
