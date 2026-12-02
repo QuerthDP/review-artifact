@@ -9,7 +9,7 @@ server for the PR already runs, it is reused (the line says "reused": true). --p
 
 The page is the same code as the claude.ai review artifact. The server stands in for the artifact platform: it keeps the
 page's comments/threads/changes collections in <state>/db.json, and every request the page sends to Claude arrives here.
-Mechanical requests run at once on this machine (accepting a change on the review branch or to the PR description, pushing it to the user's fork,
+Mechanical requests run at once on this machine (accepting a change, Claude's or the viewer's own edit, on the review branch or to the PR description, pushing it to the user's fork,
 GitHub sync, submitting the review, posting conversation replies). The rest (questions, change and revision requests,
 feedback, review requests, a new PR head) go to <state>/inbox.jsonl, one JSON line each, for the Claude agent answering
 the page: it takes them with "store.py next" and answers by writing docs back through store.py.

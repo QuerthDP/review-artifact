@@ -252,6 +252,16 @@
   let current = 0;             // commit index
   let openComposer = null;     // {commit, path, line, side} or {commit} for general
   let editing = null;          // comment id being edited
+  // In the local app on the viewer's own PR the viewer can also edit the code (or a commit message) on the page: the
+  // edit is saved as a change doc of their own and goes through the Accept path at once, so the server folds it into
+  // its commit on the review branch. Elsewhere nothing folds a change at once, so the editor is not offered.
+  const CAN_EDIT = PR_MINE && !!R.cfg.local, VIEWER = R.pr.author;
+  const byHand = ch => !!ch && !!ch.author && ch.author !== 'claude';
+  // The open editor: {commit, commitIdx, path, line, startLine} on a commit's own lines, plus {onChange, newStart, newEnd}
+  // on the new lines of an accepted change, {commit, commitIdx, op: 'reword'} on a commit message, or {redo: <change id>}
+  // on the viewer's own edit that is not on the review branch (failed, reverted).
+  let openEdit = null;
+  const editKey = a => 'e|' + [a.commit, a.path || '', a.startLine || '', a.line || '', a.op || '', a.onChange ? '~' + a.onChange + ':' + a.newStart + '-' + a.newEnd : '', a.redo ? '@' + a.redo : ''].join('|');
   const expanded = {}; // "<sha>:<path>" -> { gapIndex: { top, bot } } lines revealed around each hunk gap
   let viewMode = (function () { const v = lsGet('viewmode'); return v === 'unified' ? 'unified' : 'split'; })();
 
@@ -316,8 +326,8 @@
   function noteDraftAt(k, anchor) { draftAt[k] = Object.assign({}, anchor); lsSet('draftat', JSON.stringify(draftAt)); }
   function dropDraft(k) { if (k in drafts) { delete drafts[k]; lsSet('drafts', JSON.stringify(drafts)); } if (k in draftAt) { delete draftAt[k]; lsSet('draftat', JSON.stringify(draftAt)); } }
   function restoreDrafts() { document.querySelectorAll('textarea').forEach(ta => { const k = taKey(ta); if (k && drafts[k] && ta.value !== drafts[k]) ta.value = drafts[k]; }); }
-  document.addEventListener('input', e => { const ta = e.target; if (ta.tagName !== 'TEXTAREA' || !taKey(ta)) return; if (ta.value.trim()) drafts[taKey(ta)] = ta.value; else delete drafts[taKey(ta)]; lsSet('drafts', JSON.stringify(drafts)); });
-  function saveUi() { lsSet('ui', JSON.stringify({ openComposer, openAsk, editing, fbOpen, subOpen })); }
+  document.addEventListener('input', e => { const ta = e.target; if (ta.tagName !== 'TEXTAREA' || !taKey(ta) || ta.dataset.code) return; if (ta.value.trim()) drafts[taKey(ta)] = ta.value; else delete drafts[taKey(ta)]; lsSet('drafts', JSON.stringify(drafts)); });
+  function saveUi() { lsSet('ui', JSON.stringify({ openComposer, openAsk, openEdit, editing, fbOpen, subOpen })); }
   function toast(msg) { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t); setTimeout(() => t.remove(), 2200); }
   function newId() { return 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7); }
   function byCommit(sha) { return Object.values(comments).filter(c => c.commit === sha); }
@@ -602,11 +612,12 @@
         dismissOrigin(ch); toast('Accepted; suggestion queued'); syncGitHub(Object.assign({ id: cid }, doc), 'new comment'); return;
       }
       if (!await writeChange(ch.id, { status: 'accepted', applied: false, decidedAt: at, error: null })) return;
-      dismissOrigin(ch); toast('Accepted');
-      const live = document.getElementById('chg-' + ch.id) || el;
-      notifyClaude(ch, ch.shellThreadId ? '[accept change ' + ch.id + ']' : 'apply it on the review branch', live || el, 'accept change').then(sid => writeChange(ch.id, { shellThreadId: sid || ch.shellThreadId || null, notifyError: sid || ch.shellThreadId ? null : notifyErr }));
+      dismissOrigin(ch); toast(byHand(ch) ? 'Applying your edit again' : 'Accepted');
+      sendAccept(ch, el);
     } finally { chgBusy.delete(ch.id); }
   }
+  // Sends an accepted change down the Accept path: on the viewer's own PR it is folded into its commit on the review branch.
+  const sendAccept = (ch, el) => notifyClaude(ch, ch.shellThreadId ? '[accept change ' + ch.id + ']' : 'apply it on the review branch', document.getElementById('chg-' + ch.id) || el, 'accept change').then(sid => writeChange(ch.id, { shellThreadId: sid || ch.shellThreadId || null, notifyError: sid || ch.shellThreadId ? null : notifyErr }));
   // Sends the viewer's note on a proposed change to Claude, which rewrites the change in place.
   const chgNotesInFlight = new Set();
   async function sendChangeNote(ch, note, el) {
@@ -623,36 +634,42 @@
     } finally { chgNotesInFlight.delete(ch.id); }
   }
   function changeCard(ch) {
-    const st = ch.status || 'proposed', d = document.createElement('div'); d.className = 'card change cs-' + st + (st === 'accepted' && ch.autoApplied ? ' autoapplied' : ''); d.id = 'chg-' + ch.id; d.dataset.chg = ch.id;
+    // The viewer's own edit (made on the page with e) is drawn like a change applied at their request, under their name:
+    // it never goes back to Claude for a revision; one that is not on the review branch can be edited again in place.
+    const st = ch.status || 'proposed', mine = byHand(ch), d = document.createElement('div'); d.className = 'card change cs-' + st + (st === 'accepted' && (ch.autoApplied || mine) ? ' autoapplied' : '') + (mine ? ' byhand' : ''); d.id = 'chg-' + ch.id; d.dataset.chg = ch.id;
     // A change Claude applied because the viewer asked for it stays open, so the viewer sees what changed and can revert it.
-    const auto = st === 'accepted' && !!ch.autoApplied;
+    const auto = st === 'accepted' && (!!ch.autoApplied || mine), reword = ch.op === 'reword' && !ch.path;
+    const redoEd = mine && (st === 'proposed' || st === 'failed') && !!openEdit && openEdit.redo === ch.id;
     const fold = (st === 'accepted' && !ch.revertError) || st === 'declined' || st === 'stale', folded = fold && (auto ? chgHidden.has(ch.id) : !chgOpen.has(ch.id));
-    const title = auto ? '<b>Applied at your request</b>' : st === 'accepted' ? '<b>Accepted</b>' : st === 'declined' ? '<b class="struck">Declined</b>' : st === 'stale' ? '<b>Not applied: the PR changed under it</b>' : isDescChg(ch) ? (st === 'accepted' ? '<b>Applied to the PR description</b>' : '<b>Proposed: new PR description</b>') : ch.op === 'drop' && !ch.path ? '<b>Proposed: drop this commit</b>' : ch.op === 'reword' && !ch.path ? '<b>Proposed: new commit message</b>' : '<b>Proposed change</b>';
-    const spill = st === 'accepting' ? '<span class="pill revise">accepting</span>' : st === 'failed' ? '<span class="pill warn">failed</span>' : st === 'proposed' ? '<span class="pill proposed">proposed</span>' + (ch.revertedAt ? '<span class="pill" title="Reverted on the review branch">reverted</span>' : '') : ch.reverting ? '<span class="pill revise">reverting' + WAIT_DOTS + '</span>' : '';
+    const title = mine ? (st === 'accepted' ? '<b>' + (reword ? 'Message edited by you' : 'Edited by you') + '</b>' : st === 'declined' ? '<b class="struck">Your edit, discarded</b>' : st === 'stale' ? '<b>Your edit no longer applies: the PR changed under it</b>' : st === 'failed' ? '<b>Your edit is not on the review branch</b>' : '<b>Your edit, ' + (ch.revertedAt ? 'reverted' : 'not applied') + '</b>') : auto ? '<b>Applied at your request</b>' : st === 'accepted' ? '<b>Accepted</b>' : st === 'declined' ? '<b class="struck">Declined</b>' : st === 'stale' ? '<b>Not applied: the PR changed under it</b>' : isDescChg(ch) ? (st === 'accepted' ? '<b>Applied to the PR description</b>' : '<b>Proposed: new PR description</b>') : ch.op === 'drop' && !ch.path ? '<b>Proposed: drop this commit</b>' : ch.op === 'reword' && !ch.path ? '<b>Proposed: new commit message</b>' : '<b>Proposed change</b>';
+    const spill = st === 'accepting' ? '<span class="pill revise">accepting</span>' : st === 'failed' ? '<span class="pill warn">failed</span>' : st === 'proposed' ? (mine ? '' : '<span class="pill proposed">proposed</span>' + (ch.revertedAt ? '<span class="pill" title="Reverted on the review branch">reverted</span>' : '')) : ch.reverting ? '<span class="pill revise">reverting' + WAIT_DOTS + '</span>' : '';
     const sha = esc((ch.newCommit || '').slice(0, 10)), br = esc(ch.branch || 'the review branch');
     const pill = st !== 'accepted' ? '' : isDescChg(ch) ? (ch.applied === false ? '<span class="pill revise">writing to GitHub' + WAIT_DOTS + '</span>' : '<span class="pill queued">on GitHub</span>') : PR_MINE && ch.applied === false ? '<span class="pill revise" title="Claude is putting it on the review branch; no need to wait">applying' + WAIT_DOTS + '</span>' : !PR_MINE ? '<button class="pill queued linkbtn" data-act="gocomment" title="Go to the comment in your queue">' + (ch.path ? 'suggestion' : 'comment') + ' queued</button>' : ch.commitUrl ? '<a class="pill queued" href="' + esc(ch.commitUrl) + '" target="_blank" rel="noopener">' + (sha ? sha + ' on ' : 'on ') + br + '</a>' : '<span class="pill queued">' + (sha ? sha + ' on ' : 'on ') + br + '</span>';
     const tip = isDescChg(ch) ? 'Writes the new text to the PR description on GitHub, if it has not changed there since' : PR_MINE ? (ch.path ? 'Claude folds it into the commit' : ch.op === 'drop' ? 'Claude drops the commit' : 'Claude rewrites the commit message') + ' and pushes the review branch to your fork' : ch.path ? 'Queues it as a GitHub suggestion in your pending review' : 'Queues it as a commit-level comment in your pending review';
     const na = st === 'proposed' || st === 'failed' ? acceptGroup(ch).length : 1, nr = canRevert(ch) ? revertGroup(ch).length : 0;
-    const acc = '<button class="btn primary small" data-act="accept" title="' + tip + (na > 1 ? ', with the other ' + (na - 1) + ' change' + (na > 2 ? 's' : '') + ' of this request' : '') + '">' + (st === 'failed' ? 'Retry' : 'Accept') + (na > 1 ? ' all ' + na : '') + '</button>', dec = '<button class="btn small" data-act="decline">Decline</button>';
+    const acc = '<button class="btn primary small" data-act="accept" title="' + tip + (na > 1 ? ', with the other ' + (na - 1) + ' change' + (na > 2 ? 's' : '') + ' of this request' : '') + '">' + (st === 'failed' ? 'Retry' : mine ? 'Apply again' : 'Accept') + (na > 1 ? ' all ' + na : '') + '</button>', dec = '<button class="btn small" data-act="decline">' + (mine ? 'Discard' : 'Decline') + '</button>';
     // Like a Claude comment, a change can go back to Claude with a note; it stays proposed (and cannot be accepted) until
     // Claude rewrites it, and the notes and Claude's replies stay on the card.
     const revising = !!ch.note, revEd = editing === 'chg:' + ch.id && !revising && (st === 'proposed' || st === 'failed');
-    const rev = '<button class="btn small" data-act="revisechg">Ask Claude to revise</button>';
+    const rev = mine ? '<button class="btn small" data-act="reedit" title="Open the editor again with your text (e)">Edit again</button>' : '<button class="btn small" data-act="revisechg">Ask Claude to revise</button>';
     // A description change can always be copied; only the local app on the viewer's own PR can write it to GitHub.
     const copy = isDescChg(ch) ? '<button class="btn small" data-act="copydesc" title="Copy the new description text">Copy text</button>' : '';
-    const acts = st === 'proposed' || st === 'failed' ? (revising ? '<button class="btn small" data-act="withdrawrevchg">Withdraw request</button>' + dec : revEd ? '' : (isDescChg(ch) && !PR_BODY_APPLY ? '' : acc) + copy + rev + dec) : st === 'declined' ? '<button class="btn small" data-act="restorechg">Restore</button>' : st === 'stale' ? dec : nr ? '<button class="btn small" data-act="revert" title="Undo ' + (nr > 1 ? 'these ' + nr + ' changes of one request' : 'it') + ' on the review branch, as if never accepted">Revert' + (nr > 1 ? ' all ' + nr : '') + '</button>' : '';
+    const acts = st === 'proposed' || st === 'failed' ? (revising ? '<button class="btn small" data-act="withdrawrevchg">Withdraw request</button>' + dec : revEd || redoEd ? '' : (isDescChg(ch) && !PR_BODY_APPLY ? '' : acc) + copy + rev + dec) : st === 'declined' ? '<button class="btn small" data-act="restorechg">Restore</button>' : st === 'stale' ? dec : nr ? '<button class="btn small" data-act="revert" title="Undo ' + (nr > 1 ? 'these ' + nr + ' changes of one request' : 'it') + ' on the review branch, as if never accepted">Revert' + (nr > 1 ? ' all ' + nr : '') + '</button>' : '';
     const toggle = fold ? '<button class="btn small" data-act="expand">' + (folded ? 'Show change' : 'Hide change') + '</button>' : '';
     const wait = st === 'accepting' ? '<div class="pending">Waiting for Claude' + WAIT_DOTS + (ch.shellThreadId || !ch.notifyError ? '' : ' (not notified: tell Claude in chat to apply accepted changes)') + '</div>' : '';
-    const err = st === 'failed' && ch.error ? '<div class="note chgerr">' + md(ch.error) + '</div>' : st === 'accepted' && ch.revertError ? '<div class="note chgerr">Revert failed: ' + md(ch.revertError) + '</div>' : '';
+    // A failed fold of the viewer's edit says so plainly, with the server's reason; the text stays on the card.
+    const err = st === 'failed' && mine ? '<div class="note chgerr"><b>Not applied.</b> The review branch could not take this edit: ' + md(String(ch.error || 'no reason given').replace(/[.\s]*$/, '.')) + ' Your text is kept below: Edit again reopens it, Retry applies it as it is.</div>' : st === 'failed' && ch.error ? '<div class="note chgerr">' + md(ch.error) + '</div>' : st === 'accepted' && ch.revertError ? '<div class="note chgerr">Revert failed: ' + md(ch.revertError) + '</div>' : '';
     const msgs = (ch.discussion || []).map(m => '<div class="msg-row ' + m.role + '"><span class="who">' + (m.role === 'claude' ? 'Claude' : 'You') + '</span><div class="body">' + md(m.text) + '</div></div>').join('');
     const revWait = revising ? '<div class="pending">Waiting for Claude to revise it' + WAIT_DOTS + (ch.notifyError ? ' (not notified: tell Claude in chat to pick up change revision requests)' : '') + '</div>' : '';
     const disc = msgs || revWait ? '<div class="discussion">' + msgs + revWait + '</div>' : '';
     const box = revEd ? '<div class="revise"><div class="hint">Tell Claude how to change it. The change stays as is until Claude rewrites it.</div><textarea id="ta-chg-' + ch.id + '" placeholder="e.g. keep the old name, also update the caller, use a match instead"></textarea><div class="actions"><button class="btn primary small" data-act="sendchgnote">Send to Claude</button><button class="btn small" data-act="cancelrevchg">Cancel</button></div></div>' : '';
-    d.innerHTML = '<div class="card-head">' + title + spill + (revising ? '<span class="pill revise">revision requested</span>' : '') + '<span>' + esc(chgWhere(ch)) + '</span>' + pill + toggle + (fold ? acts : '') + '</div>' + (folded ? '' : (ch.reason ? '<div class="body">' + md(ch.reason) + '</div>' : '') + miniDiff(ch) + err + wait + disc + box + (!fold && acts ? '<div class="actions">' + acts + '</div>' : ''));
+    d.innerHTML = '<div class="card-head">' + title + spill + (revising ? '<span class="pill revise">revision requested</span>' : '') + '<span>' + esc(chgWhere(ch)) + '</span>' + pill + toggle + (fold ? acts : '') + '</div>' + (folded ? '' : (ch.reason && !mine ? '<div class="body">' + md(ch.reason) + '</div>' : '') + miniDiff(ch) + err + wait + disc + box + (!fold && acts ? '<div class="actions">' + acts + '</div>' : ''));
+    if (redoEd && !folded) d.appendChild(codeEditor(openEdit));
     d.addEventListener('click', e => {
       const b = e.target.closest && e.target.closest('[data-act]'), act = b && b.dataset.act; if (!act) return;
       const at = new Date().toISOString();
       if (act === 'accept') acceptChange(ch, d);
+      else if (act === 'reedit') editCode({ commit: ch.commit, commitIdx: current, path: ch.path || null, line: ch.line || null, startLine: ch.startLine || null, side: 'RIGHT', kind: 'edit', op: reword ? 'reword' : null, redo: ch.id });
       else if (act === 'revert') revertChange(ch, d);
       else if (act === 'decline') writeChange(ch.id, { status: 'declined', decidedAt: at }).then(ok => { if (ok) toast('Declined'); });
       else if (act === 'restorechg') writeChange(ch.id, { status: 'proposed', decidedAt: null }).then(ok => { if (ok) toast('Back to proposed'); });
@@ -674,6 +691,146 @@
     el.hidden = !acc.length; if (!acc.length) { el.innerHTML = ''; return; }
     const last = acc.slice().sort((a, b) => String(b.at || b.decidedAt || '').localeCompare(String(a.at || a.decidedAt || '')))[0];
     el.innerHTML = acc.length + ' accepted change' + (acc.length > 1 ? 's' : '') + ' on <code>' + esc(last.branch || 'the review branch') + '</code>, not on the PR yet' + (last.compareUrl ? ' · <a href="' + esc(last.compareUrl) + '" target="_blank" rel="noopener">Compare</a>' : '') + (acc.some(x => x.applied === false) ? ' · applying ' + acc.filter(x => x.applied === false).length + '…' : ' · <b>Push to the PR</b> when you approve');
+  }
+
+  // ---------- editing the code yourself ----------
+  const fileOf = (sha, path) => { const c = COMMITS.find(c => c.sha === sha); return (c && c.files.find(f => f.path === path)) || null; };
+  const liveOvs = (sha, path) => Object.values(changes).filter(x => (x.status === 'accepted' || x.status === 'accepting') && x.commit === sha && x.path === path && x.line && (x.side || 'RIGHT') === 'RIGHT');
+  const sameLines = (a, b) => a.length === b.length && a.every((s, i) => s === b[i]);
+  const countBlock = (text, block) => { let n = 0; for (let i = 0; i + block.length <= text.length; i++) if (block.every((s, k) => text[i + k] === s)) n++; return n; };
+  // A commit's message as it is on the review branch: the latest accepted rewording, else the PR's.
+  function curMessage(sha) {
+    const c = COMMITS.find(c => c.sha === sha), rw = Object.values(changes).filter(x => x.commit === sha && !x.path && x.op === 'reword' && x.status === 'accepted' && x.message);
+    return rw.length ? String(rw[rw.length - 1].message) : c ? [c.subject, c.body].filter(Boolean).join('\n\n') : '';
+  }
+  // The lines an edit starts from, as they are on the review branch now: the commit's own lines, the picked new lines
+  // of an accepted change, the commit message, or the text of the edit being redone. Null when they cannot be told
+  // exactly (no file text, or an accepted change covers some of the lines).
+  function editOrig(a) {
+    if (a.redo) { const ch = changes[a.redo]; return !ch ? null : ch.op === 'reword' ? String(ch.message || '').split('\n') : (ch.new || []).slice(); }
+    if (a.op === 'reword') return curMessage(a.commit).split('\n');
+    if (a.onChange) { const x = changes[a.onChange]; return x && x.status === 'accepted' && (x.new || []).length > a.newEnd ? x.new.slice(a.newStart, a.newEnd + 1) : null; }
+    const f = fileOf(a.commit, a.path), from = a.startLine || a.line;
+    if (!f || !f.text || !a.line || a.line > f.text.length || liveOvs(a.commit, a.path).some(x => (x.startLine || x.line) <= a.line && x.line >= from)) return null;
+    return f.text.slice(from - 1, a.line);
+  }
+  // The server finds the lines to replace by their text, nearest to their line number. An edit of lines that read the
+  // same elsewhere in the file (a closing brace, a blank line) could land on the wrong ones, so it takes in the lines
+  // around it until the block is found once, in this commit and in the latest one touching the file. Null when it
+  // still is not.
+  function uniqueBlock(sha, path, from, to, old, nw, onChg) {
+    const f = fileOf(sha, path), text = (f && f.text) || [], last = COMMITS.slice().reverse().map(c => c.files.find(x => x.path === path)).find(x => x && x.text), tip = (last && last.text) || text;
+    const taken = liveOvs(sha, path).filter(x => x.id !== onChg), free = n => n >= 1 && n <= text.length && !taken.some(x => n >= (x.startLine || x.line) && n <= x.line);
+    const once = () => old.length > 0 && [text, tip].every(t => countBlock(t, old) <= (onChg ? 0 : 1));
+    old = old.slice(); nw = nw.slice();
+    for (let step = 0; step < 12 && !once(); step++) {
+      const up = free(from - 1), down = free(to + 1); if (!up && !down) break;
+      if (up) { from--; old.unshift(text[from - 1]); nw.unshift(text[from - 1]); }
+      if (down) { to++; old.push(text[to - 1]); nw.push(text[to - 1]); }
+    }
+    return once() ? { from, to, old, new: nw } : null;
+  }
+  function editCode(a) {
+    if (!CAN_EDIT) { toast('Editing the code yourself works only in the local app, on your own PR'); return; }
+    if (!a.redo && isDropped(a.commit)) { toast('This commit is dropped on the review branch; revert that first'); return; }
+    if (editOrig(a) == null) { toast(a.redo ? 'That edit is gone' : a.onChange ? 'That change is no longer on the review branch' : 'These lines cannot be edited as they are: an accepted change covers some of them (edit its lines), or the file has no text here'); return; }
+    openEdit = a; openComposer = null; openAsk = null; editing = null; renderAll();
+    setTimeout(() => { const t = document.getElementById('edit-ta'); if (t) { t.scrollIntoView({ block: 'center' }); t.focus(); } }, 0);
+  }
+  function editOverlay(x, rows) {
+    const rs = rows.slice().sort((a, b) => +a.dataset.ovi - +b.dataset.ovi);
+    editCode({ commit: x.commit, commitIdx: current, path: x.path, line: x.line, startLine: x.startLine || null, side: 'RIGHT', kind: 'edit', onChange: x.id, newStart: +rs[0].dataset.ovi, newEnd: +rs[rs.length - 1].dataset.ovi });
+  }
+  // The indentation Tab inserts: a tab where the file uses tabs, else the step its lines are most often indented by.
+  function indentOf(a) {
+    const f = a.path && fileOf(a.commit, a.path), ls = ((f && f.text) || []).filter(s => s.trim()).slice(0, 2000);
+    if (ls.some(s => s[0] === '\t')) return '\t';
+    const steps = {}; let prev = 0;
+    ls.forEach(s => { const w = /^ */.exec(s)[0].length; if (w > prev) steps[w - prev] = (steps[w - prev] || 0) + 1; prev = w; });
+    const best = Object.keys(steps).map(Number).filter(n => n >= 2 && n <= 8).sort((x, y) => steps[y] - steps[x])[0];
+    return ' '.repeat(best || 4);
+  }
+  // The editor is a monospace text box holding the lines as they are now. Its element is kept across re-renders, so the
+  // text, the caret and the undo history survive them; the text is also a draft (kept even when emptied, which means
+  // "delete the lines") until it is saved or cancelled.
+  let editNode = null;
+  function codeEditor(a) {
+    const key = editKey(a);
+    if (editNode && editNode.key === key) { editNode.el.querySelector('textarea').dataset.kept = '1'; return editNode.el; }
+    noteDraftAt(key, a);
+    const lines = editOrig(a) || [], orig = lines.join('\n'), msg = a.op === 'reword', cm = COMMITS.find(c => c.sha === a.commit) || {};
+    const where = msg ? 'the message of commit ' + (cm.short || '') : a.path + lineLabel(a) + (a.onChange && !a.redo ? ' · new lines of an accepted change' : '');
+    const d = document.createElement('div'); d.className = 'composer codeedit';
+    d.innerHTML = '<div class="hint">' + (a.redo ? 'Edit again' : 'Edit yourself') + ' · ' + esc(where) + ' · ' + (msg ? 'Save rewrites the message on the review branch at once' : 'Save folds it into the commit on the review branch at once; empty text deletes the line' + (lines.length > 1 ? 's' : '')) + ' · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> saves, <kbd>Tab</kbd> indents, <kbd>Esc</kbd> closes and keeps the draft</div><textarea id="edit-ta" data-code="1" data-draft="' + esc(key) + '" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" aria-label="' + (msg ? 'Commit message' : 'Code of the selected lines') + '"></textarea><div class="actions"><button class="btn primary small" id="edit-save">' + (msg ? 'Save the message' : 'Save to the commit') + '</button><button class="btn small" id="edit-cancel">Cancel</button></div>';
+    const ta = d.querySelector('textarea'); ta.value = key in drafts ? drafts[key] : orig; ta.dataset.indent = msg ? '    ' : indentOf(a);
+    const fit = () => { ta.rows = Math.max(2, Math.min(40, ta.value.split('\n').length + 1)); };
+    ta.addEventListener('input', () => { if (ta.value !== orig) drafts[key] = ta.value; else delete drafts[key]; lsSet('drafts', JSON.stringify(drafts)); fit(); });
+    fit();
+    d.querySelector('#edit-save').onclick = () => saveCode(a, ta.value, d);
+    d.querySelector('#edit-cancel').onclick = () => { dropDraft(key); openEdit = null; editNode = null; renderAll(); };
+    editNode = { key, el: d };
+    return d;
+  }
+  // It types like an editor, not like the page's other text boxes: Enter starts a line at the indentation of the
+  // current one, Tab indents (every picked line, when several are) and Shift+Tab unindents, Ctrl+Enter saves.
+  function codeKey(e) {
+    const ta = e.target, v = ta.value, s = ta.selectionStart, en = ta.selectionEnd, unit = ta.dataset.indent || '    ';
+    // Typed through the browser's own editing where it can, so that undo keeps working.
+    const put = (text, a, b) => { ta.setSelectionRange(a, b); if (!(text && document.execCommand && document.execCommand('insertText', false, text))) { ta.setRangeText(text, a, b, 'end'); ta.dispatchEvent(new Event('input', { bubbles: true })); } };
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); const b = ta.parentElement.querySelector('#edit-save'); if (b) b.click(); return true; }
+    if (e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return false;
+    const ls = v.lastIndexOf('\n', s - 1) + 1;
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); put('\n' + /^[ \t]*/.exec(v.slice(ls, s))[0], s, en); return true; }
+    if (e.key !== 'Tab') return false;
+    e.preventDefault();
+    if (s === en && !e.shiftKey) { put(unit === '\t' ? unit : ' '.repeat(unit.length - (s - ls) % unit.length), s, en); return true; }
+    let le = v.indexOf('\n', en > s && v[en - 1] === '\n' ? en - 1 : en); if (le < 0) le = v.length;
+    const was = v.slice(ls, le).split('\n'), now = was.map(l => e.shiftKey ? (l[0] === '\t' ? l.slice(1) : l.replace(new RegExp('^ {1,' + (unit === '\t' ? 4 : unit.length) + '}'), '')) : (l ? unit + l : l)), text = now.join('\n');
+    if (text === v.slice(ls, le)) return true;
+    put(text, ls, le);
+    if (s === en) { const at = Math.max(ls, s + now[0].length - was[0].length); ta.setSelectionRange(at, at); } else ta.setSelectionRange(ls, ls + text.length);
+    return true;
+  }
+  // Saving writes the edit as a change of the viewer's own, already accepted, and sends it down the Accept path: the
+  // server folds it into its commit. Nothing is written when the text is as it was; no text at all removes the lines.
+  const editBusy = new Set();
+  async function saveCode(a, text, el) {
+    const key = editKey(a); if (editBusy.has(key)) return;
+    const redo = a.redo ? changes[a.redo] : null, msg = a.op === 'reword', at = new Date().toISOString();
+    const done = () => { dropDraft(key); openEdit = null; editNode = null; renderAll(); };
+    if (a.redo && !redo) { toast('That edit is gone'); return; }
+    if (!db) { toast('Store unavailable'); return; }
+    let data;
+    if (msg) {
+      const m = text.replace(/\s+$/, ''), was = redo ? String(redo.oldMessage || '') : curMessage(a.commit);
+      if (!m.trim()) { toast('A commit message cannot be empty'); return; }
+      if (m === was.replace(/\s+$/, '')) { if (redo) toast('That is the message the commit already has; discard the edit instead'); else { done(); toast('Nothing changed'); } return; }
+      data = redo ? { message: m } : { commit: a.commit, path: null, line: null, startLine: null, side: 'RIGHT', op: 'reword', message: m, oldMessage: was };
+    } else {
+      const nw = text === '' ? [] : text.split('\n');
+      if (redo) {
+        if (sameLines(nw, redo.old || [])) { toast('That is what the lines already say; discard the edit instead'); return; }
+        data = { new: nw };
+      } else {
+        const cur = editOrig(a); if (!cur) { toast('These lines changed under the editor; your text is kept as a draft'); return; }
+        if (sameLines(nw, cur)) { done(); toast('Nothing changed'); return; }
+        const x = a.onChange ? changes[a.onChange] : null;
+        const b = x ? uniqueBlock(a.commit, a.path, x.startLine || x.line, x.line, x.new, x.new.slice(0, a.newStart).concat(nw, x.new.slice(a.newEnd + 1)), x.id) : uniqueBlock(a.commit, a.path, a.startLine || a.line, a.line, cur, nw, null);
+        if (!b) { toast('These lines read the same in several places of the file: pick a wider range, so the edit cannot land on the wrong ones'); return; }
+        data = { commit: a.commit, path: a.path, startLine: b.from === b.to ? null : b.from, line: b.to, side: 'RIGHT', old: b.old, new: b.new };
+        if (x) { data.onChange = x.id; data.newEnd = a.newEnd; }
+      }
+    }
+    Object.assign(data, { status: 'accepted', applied: false, autoApplied: true, decidedAt: at, error: null }, redo ? {} : { reason: 'Edited by hand', author: VIEWER, at });
+    const id = a.redo || 'edit_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+    editBusy.add(key);
+    try {
+      try { if (redo) await db.collection('changes').doc(id).update(data); else await db.collection('changes').doc(id).set(data); }
+      catch (e) { toast('Could not save: ' + (e && e.code || 'error')); return; }
+      done(); toast(msg ? 'Saved; rewriting the message on the review branch' : 'Saved; folding it into the commit');
+      if (!current_()) { const r = document.getElementById('ov-' + id + '-0') || document.getElementById('chg-' + id); if (r) setCursor(r, false); }
+      sendAccept(Object.assign({ id }, redo || {}, data), el);
+    } finally { editBusy.delete(key); }
   }
 
   function composer(anchor) {
@@ -799,6 +956,7 @@
     threadsAt(c.sha, null, null).forEach(t => g.appendChild(threadCard(t, h2)));
     ghAt(c.sha, null, null).forEach(t => g.appendChild(ghThreadCard(t)));
     if (openAsk && !openAsk.about && openAsk.commitIdx === current && !openAsk.path && openAsk.kind !== 'feedback') g.appendChild(askComposer(openAsk, h2));
+    if (openEdit && openEdit.op === 'reword' && !openEdit.redo && openEdit.commit === c.sha) g.appendChild(codeEditor(openEdit));
     if (orphan.length) { const h = document.createElement('div'); h.className = 'empty'; h.textContent = 'Anchored to files not in this commit:'; g.appendChild(h); orphan.forEach(x => g.appendChild(card(x))); }
     if (openComposer && openComposer.commitIdx === current && !openComposer.path && !openComposer.replyTo && !openComposer.replyToConv) g.appendChild(composer(openComposer));
     else {
@@ -806,6 +964,7 @@
       const b = document.createElement('button'); b.className = 'btn small'; b.textContent = '+ Queue a commit-level GitHub comment'; b.dataset.k = '1'; b.onclick = () => { openComposer = { commit: c.sha, commitIdx: current }; renderAll(); }; row.appendChild(b);
       const a = document.createElement('button'); a.className = 'btn small ask'; a.textContent = '? Ask Claude about this commit'; a.dataset.i = '1'; a.onclick = () => askAbout({ commit: c.sha, commitIdx: current }); row.appendChild(a);
       const m = document.createElement('button'); m.className = 'btn small'; m.style.color = 'var(--proposed)'; m.style.borderColor = 'var(--proposed)'; m.textContent = '✎ Ask Claude to change this commit'; m.title = 'Reword its message, drop it, or rework it as a whole (m)'; m.dataset.m = '1'; m.onclick = () => askAbout({ commit: c.sha, commitIdx: current, kind: 'modify' }); row.appendChild(m);
+      if (CAN_EDIT) { const ed = document.createElement('button'); ed.className = 'btn small'; ed.style.color = 'var(--queued)'; ed.style.borderColor = 'var(--queued)'; ed.textContent = '✏︎ Edit the message'; ed.title = 'Rewrite this commit\'s message yourself; it is saved on the review branch at once (e)'; ed.dataset.e = '1'; ed.onclick = () => editCode({ commit: c.sha, commitIdx: current, kind: 'edit', op: 'reword' }); row.appendChild(ed); }
       g.appendChild(row);
     }
     // Every item of the commit-level section is a keyboard stop, before the files.
@@ -839,21 +998,23 @@
       // Accepted changes (and, faded, those being accepted) on the viewer's PR: the replaced lines struck in amber, the new ones drawn after them.
       const ovs = PR_MINE ? fileChanges.filter(x => x.status === 'accepted' || x.status === 'accepting') : [];
       const cols = split ? 4 : 3;
-      const cellNum = (side, line, cls) => '<td class="num ' + cls + '">' + (line != null ? '<span class="lbtns"><button class="addbtn" data-side="' + side + '" data-line="' + line + '" title="Queue a GitHub comment on this line" aria-label="Queue a GitHub comment on this line">+</button>' + (side === 'RIGHT' ? '<button class="modbtn" title="Ask Claude to change this line" aria-label="Ask Claude to change this line">✎</button>' : '') + '<button class="askbtn" title="Ask Claude about this line" aria-label="Ask Claude about this line">?</button></span>' + line : '') + '</td>';
+      const cellNum = (side, line, cls) => '<td class="num ' + cls + '">' + (line != null ? '<span class="lbtns"><button class="addbtn" data-side="' + side + '" data-line="' + line + '" title="Queue a GitHub comment on this line" aria-label="Queue a GitHub comment on this line">+</button>' + (side === 'RIGHT' ? '<button class="modbtn" title="Ask Claude to change this line" aria-label="Ask Claude to change this line">✎</button>' + (CAN_EDIT ? '<button class="editbtn" title="Edit this line yourself" aria-label="Edit this line yourself">✏︎</button>' : '') : '') + '<button class="askbtn" title="Ask Claude about this line" aria-label="Ask Claude about this line">?</button></span>' + line : '') + '</td>';
       const lang = langOf(f.path);
       const cellCode = (t, s, cls, range) => { let h = hl(s, lang); if (range) h = markRange(h, range[0], range[1]); return '<td class="code ' + cls + '">' + (t ? '<span class="marker">' + (t === 'a' ? '+' : t === 'd' ? '−' : ' ') + '</span>' + h : '') + '</td>'; };
       const emptyPair = (left) => '<td class="num ' + (left ? 'left ' : '') + 'empty"></td><td class="code ' + (left ? 'l' : 'r') + ' empty"></td>';
       // Synthetic rows hold no line numbers or ids: comments keep anchoring to the PR's own lines, and the cursor skips them.
       const ovSlots = {}; // accepted change id -> rows whose new side it blanked (split view), filled with its new lines
+      // The open code editor hangs under the last line it edits; when that line is not drawn (a folded gap after a reload), under the diff.
+      const edHere = !!openEdit && !openEdit.redo && !!openEdit.path && openEdit.commit === c.sha && openEdit.path === f.path; let edPlaced = false;
       const ovRow = (x, s, i) => {
         const tr = document.createElement('tr'), pv = x.status === 'accepting'; tr.className = 'ovnew' + (pv ? ' prev' : ' done');
         // An accepted change is drawn as the plain new version, numbered from the first line it replaces; only a change still being accepted is marked as a preview.
-        const g = pv ? '<td class="num ovg"><span class="ovmark">preview</span></td>' : '<td class="num a"><span class="lbtns"><button class="modbtn" title="Ask Claude to change this line" aria-label="Ask Claude to change this line">✎</button><button class="askbtn" title="Ask Claude about this line" aria-label="Ask Claude about this line">?</button></span>' + ((x.startLine || x.line) + i) + '</td>', code = '<td class="code ' + (pv ? 'ovn' : 'a') + (split ? ' r' : '') + '"><span class="marker">+</span>' + hl(s, lang) + '</td>';
+        const g = pv ? '<td class="num ovg"><span class="ovmark">preview</span></td>' : '<td class="num a"><span class="lbtns"><button class="modbtn" title="Ask Claude to change this line" aria-label="Ask Claude to change this line">✎</button>' + (CAN_EDIT ? '<button class="editbtn" title="Edit this line yourself" aria-label="Edit this line yourself">✏︎</button>' : '') + '<button class="askbtn" title="Ask Claude about this line" aria-label="Ask Claude about this line">?</button></span>' + ((x.startLine || x.line) + i) + '</td>', code = '<td class="code ' + (pv ? 'ovn' : 'a') + (split ? ' r' : '') + '"><span class="marker">+</span>' + hl(s, lang) + '</td>';
         tr.innerHTML = split ? emptyPair(true) + g + code : (pv ? '<td class="num left ovg"></td>' : '<td class="num left a"></td>') + g + code;
         // Its own id (by change and line) lets the cursor stop on it; the change keeps its PR anchor for comments.
         tr.dataset.chg = x.id; tr.dataset.nl = s; tr.dataset.ovi = i; if (!pv) tr.id = 'ov-' + x.id + '-' + i;
         // Its ? and ✎ ask about exactly this line (Shift+click: the range from the cursor's line of the same change).
-        tr.querySelectorAll('.askbtn, .modbtn').forEach(b => b.onclick = e => { const kind = b.classList.contains('modbtn') ? 'modify' : undefined; const rows = e && e.shiftKey ? ovRangeTo(tr) : null; askOverlay(x, rows || [tr], kind); });
+        tr.querySelectorAll('.askbtn, .modbtn, .editbtn').forEach(b => b.onclick = e => { const kind = b.classList.contains('modbtn') ? 'modify' : undefined; const rows = e && e.shiftKey ? ovRangeTo(tr) : null; if (b.classList.contains('editbtn')) editOverlay(x, rows || [tr]); else askOverlay(x, rows || [tr], kind); });
         return tr;
       };
       // Conversations on the new lines of an accepted change hang under the exact line they were asked about.
@@ -877,11 +1038,13 @@
         const convs = Object.values(threads).filter(t => visibleThread(t) && !t.about && t.onChange === x.id && t.newEnd === i);
         const ask = openAsk && openAsk.onChange === x.id && openAsk.newEnd === i;
         const chsHere = fileChanges.filter(ch => ovAnchorOf(ch, x) === i);
-        if (!convs.length && !ask && !chsHere.length) return null;
+        const ed = edHere && openEdit.onChange === x.id && openEdit.newEnd === i;
+        if (!convs.length && !ask && !chsHere.length && !ed) return null;
         const ctr = document.createElement('tr'); ctr.className = 'cmt'; const td = document.createElement('td'); td.colSpan = cols; const th = document.createElement('div'); th.className = 'thread';
         convs.forEach(t => { ovShown.add(t.id); th.appendChild(threadCard(t, lineEl)); });
         chsHere.forEach(ch => { ovChgShown.add(ch.id); anchoredChg.add(ch.id); th.appendChild(changeCard(ch)); });
         if (ask) th.appendChild(askComposer(openAsk, lineEl));
+        if (ed) { edPlaced = true; th.classList.add('wide'); th.appendChild(codeEditor(openEdit)); }
         td.appendChild(th); ctr.appendChild(td); return ctr;
       };
       function threadRow(refs, lineEl) {
@@ -891,7 +1054,8 @@
         const comp = openComposer && !openComposer.replyTo && openComposer.commitIdx === current && openComposer.path === f.path && refs.some(r => openComposer.line === r.line && openComposer.side === r.side);
         const ask = openAsk && !openAsk.about && openAsk.newEnd == null && openAsk.commitIdx === current && openAsk.path === f.path && refs.some(r => openAsk.line === r.line && openAsk.side === r.side);
         const chs = fileChanges.filter(x => !ovChgShown.has(x.id) && refs.some(r => x.line === r.line && (x.side || 'RIGHT') === r.side));
-        if (!here.length && !convs.length && !ghs.length && !chs.length && !comp && !ask) return null;
+        const ed = edHere && !openEdit.onChange && refs.some(r => openEdit.line === r.line && r.side === 'RIGHT');
+        if (!here.length && !convs.length && !ghs.length && !chs.length && !comp && !ask && !ed) return null;
         const ctr = document.createElement('tr'); ctr.className = 'cmt'; const td = document.createElement('td'); td.colSpan = cols; const th = document.createElement('div'); th.className = 'thread';
         here.forEach(x => { anchored.add(x.id); th.appendChild(card(x)); });
         ghs.forEach(t => th.appendChild(ghThreadCard(t)));
@@ -899,6 +1063,7 @@
         chs.forEach(x => { anchoredChg.add(x.id); th.appendChild(changeCard(x)); });
         if (comp) th.appendChild(composer(openComposer));
         if (ask) th.appendChild(askComposer(openAsk, lineEl));
+        if (ed) { edPlaced = true; th.classList.add('wide'); th.appendChild(codeEditor(openEdit)); }
         td.appendChild(th); ctr.appendChild(td); return ctr;
       }
       function lineRow(cls, html, refs) {
@@ -909,6 +1074,7 @@
         const refOf = b => { const a = b.closest('.lbtns').querySelector('.addbtn'), sd = a && a.dataset.side; return refs.find(r => r.side === sd) || refs[refs.length - 1]; };
         tr.querySelectorAll('.askbtn').forEach(b => b.onclick = e => { const r = refOf(b); askAbout(withRange({ commit: c.sha, commitIdx: current, path: f.path, line: r.line, side: r.side }, tr, e)); });
         tr.querySelectorAll('.modbtn').forEach(b => b.onclick = e => { const r = refOf(b); askAbout(withRange({ commit: c.sha, commitIdx: current, path: f.path, line: r.line, side: r.side, kind: 'modify' }, tr, e)); });
+        tr.querySelectorAll('.editbtn').forEach(b => b.onclick = e => { const r = refOf(b); editCode(withRange({ commit: c.sha, commitIdx: current, path: f.path, line: r.line, side: 'RIGHT', kind: 'edit' }, tr, e)); });
         tr.querySelectorAll('.addbtn').forEach(b => b.onclick = e => { openComposer = withRange({ commit: c.sha, commitIdx: current, path: f.path, line: parseInt(b.dataset.line, 10), side: b.dataset.side }, tr, e); editing = null; renderAll(); setTimeout(() => { const t = document.getElementById('composer-ta'); if (t) t.scrollIntoView({ block: 'center' }); }, 0); });
         const rr = refs.find(r => r.side === 'RIGHT'), ov = rr ? ovs.filter(x => rr.line >= (x.startLine || x.line) && rr.line <= x.line) : [];
         // Lines an accepted change replaced are hidden (their comments and the change card still show below); a change being accepted strikes them.
@@ -997,6 +1163,7 @@
       table.appendChild(tbody); wrap.appendChild(table); sec.appendChild(wrap);
       const lost = fileComments.filter(x => !anchored.has(x.id)), lostChg = fileChanges.filter(x => !anchoredChg.has(x.id));
       if (lost.length || lostChg.length) { const th = document.createElement('div'); th.className = 'thread'; const h = document.createElement('div'); h.className = 'empty'; h.textContent = 'Comments whose line is outside this diff:'; th.appendChild(h); lost.forEach(x => th.appendChild(card(x))); lostChg.forEach(x => th.appendChild(changeCard(x))); wrap.appendChild(th); }
+      if (edHere && !edPlaced && editOrig(openEdit)) { const th = document.createElement('div'); th.className = 'thread wide'; th.appendChild(codeEditor(openEdit)); wrap.appendChild(th); }
       col.appendChild(sec);
     });
     root.appendChild(col);
@@ -1006,16 +1173,16 @@
   function renderQueue() {
     const el = document.getElementById('queue'); el.innerHTML = '<h2>Review queue</h2>';
     const all = Object.values(comments).sort((a, b) => (a.commit === b.commit ? 0 : COMMITS.findIndex(c => c.sha === a.commit) - COMMITS.findIndex(c => c.sha === b.commit)) || (a.path || '').localeCompare(b.path || '') || (a.line || 0) - (b.line || 0));
-    if (!all.length && !Object.keys(threads).length && !Object.keys(changes).length) { el.innerHTML += '<div class="empty">' + (dbReady ? 'No comments yet. Hover a diff line and press + to add one.' : 'Loading comments…') + '</div>'; return; }
-    const unsent = Object.keys(drafts).filter(k => draftAt[k] && (drafts[k] || '').trim() && !(openComposer && 'c|' + draftKey(openComposer) === k) && !(openAsk && 'a|' + draftKey(openAsk) === k));
+    const unsent = Object.keys(drafts).filter(k => draftAt[k] && ((drafts[k] || '').trim() || k[0] === 'e') && !(openComposer && 'c|' + draftKey(openComposer) === k) && !(openAsk && 'a|' + draftKey(openAsk) === k) && !(openEdit && editKey(openEdit) === k) && (k[0] !== 'e' || CAN_EDIT));
+    if (!unsent.length && !all.length && !Object.keys(threads).length && !Object.keys(changes).length) { el.innerHTML += '<div class="empty">' + (dbReady ? 'No comments yet. Hover a diff line and press + to add one.' : 'Loading comments…') + '</div>'; return; }
     if (unsent.length) {
       const g = document.createElement('div'); g.className = 'qgroup';
       g.innerHTML = '<h3><span class="pill proposed">' + unsent.length + '</span>Unsent drafts</h3>';
       unsent.forEach(k => {
         const a = draftAt[k], ci = pageOf(a); if (ci < -1 || (ci < 0 && !onOv(a))) return;
         const b = document.createElement('button'); b.className = 'qitem';
-        b.innerHTML = '<div class="where">' + pageLabel(ci) + ' · ' + esc(a.path ? a.path + lineLabel(a) : ci < 0 ? 'PR conversation' : 'commit-level') + ' · ' + (k[0] === 'c' ? 'comment' : a.kind === 'modify' ? 'change request' : 'question') + '</div><div class="snip">' + esc(drafts[k].split('\n')[0]) + '</div>';
-        b.onclick = () => { go(ci); const an = Object.assign({}, a, { commitIdx: Math.max(ci, 0) }); if (k[0] === 'c') { openComposer = an; openAsk = null; } else { openAsk = an; openComposer = null; } renderAll(); setTimeout(() => { const t = document.getElementById(k[0] === 'c' ? 'composer-ta' : 'ask-ta'); if (t) { const sec = t.closest('.file'); if (sec) { sec.classList.remove('collapsed'); sec.hidden = false; } t.scrollIntoView({ block: 'center' }); t.focus(); } }, 0); };
+        b.innerHTML = '<div class="where">' + pageLabel(ci) + ' · ' + esc(a.path ? a.path + lineLabel(a) : ci < 0 ? 'PR conversation' : 'commit-level') + ' · ' + (k[0] === 'c' ? 'comment' : k[0] === 'e' ? (a.op === 'reword' ? 'your message edit' : 'your edit') : a.kind === 'modify' ? 'change request' : 'question') + '</div><div class="snip">' + esc(drafts[k].split('\n')[0] || (drafts[k] ? '' : '(the lines are deleted)')) + '</div>';
+        b.onclick = () => { go(ci); const an = Object.assign({}, a, { commitIdx: Math.max(ci, 0) }); if (k[0] === 'e') { openEdit = an; openComposer = null; openAsk = null; } else if (k[0] === 'c') { openComposer = an; openAsk = null; } else { openAsk = an; openComposer = null; } renderAll(); setTimeout(() => { const t = document.getElementById(k[0] === 'e' ? 'edit-ta' : k[0] === 'c' ? 'composer-ta' : 'ask-ta'); if (t) { const sec = t.closest('.file'); if (sec) { sec.classList.remove('collapsed'); sec.hidden = false; } t.scrollIntoView({ block: 'center' }); t.focus(); } }, 0); };
         g.appendChild(b);
       });
       el.appendChild(g);
@@ -1104,7 +1271,7 @@
   ['input', 'keyup', 'click'].forEach(ev => document.addEventListener(ev, e => { if (e.target.tagName === 'TEXTAREA') { focusPos = e.target.selectionStart; lsSet('focuspos', String(focusPos)); } }));
   // Sending a message (or saving a comment) ends the typing: the box loses focus and is not focused again by the re-render,
   // so the keyboard shortcuts work right away.
-  const SEND_BTNS = '#ask-send, #composer-save, [data-act="followup"], [data-act="sendnote"], [data-act="sendchgnote"], [data-act="saveedit"]';
+  const SEND_BTNS = '#ask-send, #composer-save, #edit-save, [data-act="followup"], [data-act="sendnote"], [data-act="sendchgnote"], [data-act="saveedit"]';
   document.addEventListener('click', e => {
     if (!e.target.closest || !e.target.closest(SEND_BTNS)) return;
     lsSet('focus', ''); setTimeout(() => { const a = document.activeElement; if (a && a.tagName === 'TEXTAREA' && a.blur) a.blur(); lsSet('focus', ''); }, 0);
@@ -1113,10 +1280,11 @@
     const id = lsGet('focus'), ta = id && document.getElementById(id), a = document.activeElement;
     if (!ta || a === ta || (a && a.tagName === 'TEXTAREA')) return;
     const pos = Math.min(parseInt(lsGet('focuspos') || '0', 10) || 0, ta.value.length);
-    ta.focus({ preventScroll: true }); ta.setSelectionRange(pos, pos);
+    // The code editor's element is kept across re-renders and with it its own caret and selection.
+    ta.focus({ preventScroll: true }); if (!ta.dataset.kept) ta.setSelectionRange(pos, pos);
   }
   // Esc leaves every text box too: forget the remembered one so the re-render does not focus it again.
-  function closeAll() { showKeys(false); clearSel(); lsSet('focus', ''); const a = document.activeElement; if (a && a.blur && (a.tagName === 'TEXTAREA' || a.tagName === 'INPUT')) a.blur(); openComposer = null; openAsk = null; editing = null; fbOpen = false; showFbDone = false; fbCur = Infinity; subOpen = false; renderSubmit(); renderAll(); }
+  function closeAll() { showKeys(false); clearSel(); lsSet('focus', ''); const a = document.activeElement; if (a && a.blur && (a.tagName === 'TEXTAREA' || a.tagName === 'INPUT')) a.blur(); if (openEdit && !(editKey(openEdit) in drafts)) dropDraft(editKey(openEdit)); openEdit = null; editNode = null; openComposer = null; openAsk = null; editing = null; fbOpen = false; showFbDone = false; fbCur = Infinity; subOpen = false; renderSubmit(); renderAll(); }
   // Submitting the review is the viewer's explicit, two-click action; Claude performs it on GitHub when notified.
   let subOpen = false;
   function toggleSubmit() { subOpen = !subOpen; if (subOpen && fbOpen) { fbOpen = false; renderFeedback(); } renderSubmit(); }
@@ -1466,7 +1634,7 @@
       const here = current_(), pick = '.card, .chat, .ghthread';
       const item = lastCmt ? (lastCmt.matches(pick) ? lastCmt : lastCmt.querySelector('.thread > .card, .thread > .chat, .thread > .ghthread')) : here && here.matches(pick) ? here : null;
       if (item && item.matches('.chat')) { const ta = item.querySelector('.followup textarea'); if (ta) { ta.scrollIntoView({ block: 'center' }); ta.focus(); return; } }
-      if (item && item.matches('.card.change')) { const rb = item.querySelector('[data-act="revisechg"]'); if (rb) rb.click(); else toast(item.querySelector('[data-act="withdrawrevchg"]') ? 'Already with Claude' : 'Only a proposed change can be revised'); return; }
+      if (item && item.matches('.card.change')) { const rb = item.querySelector('[data-act="revisechg"]'); if (rb) rb.click(); else toast(item.classList.contains('byhand') ? 'This is your own edit: e edits it again while it is not on the review branch' : item.querySelector('[data-act="withdrawrevchg"]') ? 'Already with Claude' : 'Only a proposed change can be revised'); return; }
       const c = item && item.matches('.card') && comments[item.dataset.cid];
       if (c) {
         const rev = Array.from(item.querySelectorAll('[data-act="edit"]')).find(x => x.textContent === 'Ask Claude to revise');
@@ -1478,12 +1646,18 @@
       if (cv) { askAbout({ commit: COMMITS[0].sha, commitIdx: 0, about: cv.url, aboutText: convText(cv) }); return; }
       if (gt) { const gb = item.querySelector('.ghbody'); askAbout({ commit: gt.commit, commitIdx: current, path: gt.path || null, line: gt.line || null, side: gt.side || null, about: gt.id, aboutText: gb ? gb.textContent : '' }); return; }
     }
+    // e edits the selected lines yourself; on your own edit that is not on the review branch, it opens that edit again.
+    if (sel === '.editbtn') {
+      if (!CAN_EDIT) { toast('Editing the code yourself works only in the local app, on your own PR'); return; }
+      const at = lastCmt || current_(), rb = at && at.matches ? (at.matches('.card.change') ? at.querySelector('[data-act="reedit"]') : lastCmt ? at.querySelector('.thread > .card.change [data-act="reedit"]') : null) : null;
+      if (rb) { rb.click(); return; }
+    }
     if (sel === '.modbtn') {
       const at = lastCmt || current_(), pc = at && at.closest ? at.closest('.prconv') : null;
       if (pc) { const b = pc.querySelector(':scope > .actions [data-act="descmod"]'); if (b) b.click(); else toast(pc.classList.contains('prdesc') ? 'Close the open box first' : 'Only the PR description can be changed; a asks Claude to draft a reply'); return; }
     }
     const cur = lineOf(current_());
-    if (cur && cur.classList.contains('gstop')) { const b = document.querySelector(sel === '.askbtn' ? '#commit [data-i]' : sel === '.addbtn' ? '#commit [data-k]' : sel === '.modbtn' ? '#commit [data-m]' : null); if (b) b.click(); else toast('Not available at commit level'); return; }
+    if (cur && cur.classList.contains('gstop')) { const b = document.querySelector(sel === '.askbtn' ? '#commit [data-i]' : sel === '.addbtn' ? '#commit [data-k]' : sel === '.modbtn' ? '#commit [data-m]' : sel === '.editbtn' ? '#commit [data-e]' : null); if (b) b.click(); else toast(sel === '.editbtn' && current >= 0 ? 'Close the open box first' : 'Not available at commit level'); return; }
     // A line an accepted change wrote exists only on the review branch: i and m talk to Claude about it (anchored at the
     // change's lines), while a GitHub comment has to wait until the branch is pushed to the PR. In the split view the
     // filled right side of a removed line counts as that new line.
@@ -1500,7 +1674,7 @@
         const cmt = cur.nextElementSibling, chat = cmt && cmt.classList.contains('cmt') ? Array.from(cmt.querySelectorAll('.thread > .chat')).filter(c => !c.querySelector('[data-act="restore"]')).pop() : null;
         const ta = chat && chat.querySelector('.followup textarea'); if (ta) { ta.scrollIntoView({ block: 'center' }); ta.focus(); return; }
       }
-      clearSel(); askOverlay(changes[ovRows[0].dataset.chg], ovRows, sel === '.modbtn' ? 'modify' : undefined); return;
+      clearSel(); if (sel === '.editbtn') editOverlay(changes[ovRows[0].dataset.chg], ovRows); else askOverlay(changes[ovRows[0].dataset.chg], ovRows, sel === '.modbtn' ? 'modify' : undefined); return;
     }
     if (!cur || !cur.matches('tr.line')) { toast('Select a line first (j / l)'); return; }
     const rows = picked, rangeSide = rows && viewMode === 'split' ? (selSide || effSide(cur) || 'RIGHT') : null;
@@ -1514,7 +1688,7 @@
     // The buttons of the side the cursor is on (the new side outside the split view, where each row has one side).
     const side = rangeSide || effSide(cur) || 'RIGHT', sideOf = x => { const a = x.closest('.lbtns').querySelector('.addbtn'); return a && a.dataset.side; };
     const btns = Array.from(row.querySelectorAll(sel)), b = isSplitRow(row) ? btns.find(x => sideOf(x) === side) : (btns.find(x => sideOf(x) === 'RIGHT') || btns[btns.length - 1]);
-    if (b) b.click(); else if (sel === '.modbtn') toast(side === 'LEFT' && isSplitRow(row) ? 'Claude changes the new code: press → for the new side' : 'Claude changes the new code: pick a new or unchanged line'); else toast('Nothing on this side of the line');
+    if (b) b.click(); else if (sel === '.modbtn' || sel === '.editbtn') toast((sel === '.modbtn' ? 'Claude changes the new code: ' : 'Only the new code can be edited: ') + (side === 'LEFT' && isSplitRow(row) ? 'press → for the new side' : 'pick a new or unchanged line')); else toast('Nothing on this side of the line');
   }
   // v marks the file holding the cursor as viewed, or unmarks it; a viewed file collapses, so the cursor moves to its
   // header, and an unmarked one expands again.
@@ -1650,6 +1824,8 @@
   document.getElementById('keyshint').onclick = () => showKeys(document.getElementById('keys-panel').hidden);
   document.addEventListener('keydown', e => {
     if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT') {
+      // The code editor: Enter and Tab type, Ctrl+Enter saves, Esc closes it (the draft is kept).
+      if (e.target.dataset.code) { if (!codeKey(e) && e.key === 'Escape') closeAll(); return; }
       // Enter sends, Shift+Enter starts a new line.
       // In the review summary Up / Down pick the review type, and Enter arms, then submits.
       if (e.target.id === 'sub-body' && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey) { e.preventDefault(); stepReviewType(e.key === 'ArrowDown' ? 1 : -1); return; }
@@ -1675,7 +1851,7 @@
       ']': () => go(current + 1), '[': () => go(current - 1), ArrowRight: () => sideKey('RIGHT') || toQueue(), ArrowLeft: () => sideKey('LEFT') || toDiff(),
       j: () => moveCursor(-1, true), ArrowUp: () => region === 'queue' ? moveQ(-1) : arrowMove(-1), l: () => moveCursor(1, true), ArrowDown: () => region === 'queue' ? moveQ(1) : arrowMove(1),
       PageUp: () => pageCursor(-1), PageDown: () => pageCursor(1),
-      n: () => stepComment(1), p: () => stepComment(-1), k: () => lineAction('.addbtn'), i: () => lineAction('.askbtn'), u: () => toggleSubmit(), v: () => toggleViewed(), t: () => showKeys(document.getElementById('keys-panel').hidden), f: () => toggleFeedback(), d: () => ghResolveKey() || cardAction(['[data-act="dismiss"], .chat [data-act="restore"]', '[data-act="reject"], .card > .actions [data-act="restore"]', '[data-act="hidedisc"], [data-act="showdisc"]', '.change [data-act="decline"], .change [data-act="restorechg"], .change.autoapplied [data-act="expand"]', '.ghthread > .actions [data-act="ghresolve"], .ghthread > .actions [data-act="ghunresolve"]'], 'Nothing to dismiss here'), q: () => cardAction(['[data-act="approve"]', '.change [data-act="accept"]'], 'No proposed comment or change here'), r: () => cardAction('[data-act="reviewed"]', 'No Claude comment to mark here'), h: () => document.getElementById('queuetoggle').click(), m: () => lineAction('.modbtn'), a: () => draftReplyKey(), c: () => toggleTop(), Enter: () => enterCursor()
+      n: () => stepComment(1), p: () => stepComment(-1), k: () => lineAction('.addbtn'), i: () => lineAction('.askbtn'), u: () => toggleSubmit(), v: () => toggleViewed(), t: () => showKeys(document.getElementById('keys-panel').hidden), f: () => toggleFeedback(), d: () => ghResolveKey() || cardAction(['[data-act="dismiss"], .chat [data-act="restore"]', '[data-act="reject"], .card > .actions [data-act="restore"]', '[data-act="hidedisc"], [data-act="showdisc"]', '.change [data-act="decline"], .change [data-act="restorechg"], .change.autoapplied [data-act="expand"]', '.ghthread > .actions [data-act="ghresolve"], .ghthread > .actions [data-act="ghunresolve"]'], 'Nothing to dismiss here'), q: () => cardAction(['[data-act="approve"]', '.change [data-act="accept"]'], 'No proposed comment or change here'), r: () => cardAction('[data-act="reviewed"]', 'No Claude comment to mark here'), h: () => document.getElementById('queuetoggle').click(), m: () => lineAction('.modbtn'), e: () => lineAction('.editbtn'), a: () => draftReplyKey(), c: () => toggleTop(), Enter: () => enterCursor()
     };
     const act = keys[e.key] || (e.key.length === 1 ? keys[e.key.toLowerCase()] : null);
     // Letter keys bring the cursor back to the diff, except v on the commit stepper, which marks that commit viewed,
@@ -1705,7 +1881,9 @@
   let posT; window.addEventListener('scroll', () => { clearTimeout(posT); posT = setTimeout(savePos, 150); }, { passive: true });
   window.addEventListener('pagehide', savePos);
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
-  try { const ui = JSON.parse(lsGet('ui') || 'null'); if (ui) ({ openComposer, openAsk, editing, fbOpen, subOpen } = ui); } catch (e) {}
+  try { const ui = JSON.parse(lsGet('ui') || 'null'); if (ui) { ({ openComposer, openAsk, editing, fbOpen, subOpen } = ui); openEdit = ui.openEdit || null; } } catch (e) {}
+  // An editor left open on a commit the series no longer has (or where editing is not offered) is closed; its draft stays.
+  if (openEdit && (!CAN_EDIT || !COMMITS[openEdit.commitIdx] || COMMITS[openEdit.commitIdx].sha !== openEdit.commit)) openEdit = null;
   if (subOpen) renderSubmit();
   { const i = hashIdx(); if (i >= -1 && i < COMMITS.length) current = i; }
   renderAll(); restorePos();
