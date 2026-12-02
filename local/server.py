@@ -16,7 +16,7 @@ the page: it takes them with "store.py next" and answers by writing docs back th
 
 Pushes go only to the user's own fork (a remote whose owner is the user's login), never to the PR's upstream repository
 or any repository of its owner. Listens on 127.0.0.1 only; POSTs need the X-Review header and a local Host."""
-import json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, traceback, urllib.request
+import calendar, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, traceback, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -122,6 +122,10 @@ def write_doc(op, col, did, data=None, if_version=None):
         for k, v in (data or {}).items():
             if v == DEL: cur.pop(k, None)
             else: cur[k] = v
+        if col == 'threads':
+            at = taken_of(cur)
+            if at: cur['takenAt'] = at
+            else: cur.pop('takenAt', None)
         docs[did] = cur; vers[did] = vers.get(did, 0) + 1
     return True
 
@@ -222,6 +226,7 @@ def to_claude(thread, text):
     with lock:
         seq[0] += 1; tid = thread or f'local_{seq[0]}'
         with open(INBOX, 'a') as f: f.write(json.dumps({'threadId': tid, 'text': text, 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}) + '\n')
+        QUEUED.add(tid); stamp({tid})
         lock.notify_all()
     return tid
 
@@ -232,14 +237,34 @@ def read_cursor():
     try: return int(open(CURSOR).read().strip() or 0)
     except (FileNotFoundError, ValueError): return 0
 
-def peek_inbox(wait):
-    """Blocks up to `wait` seconds until requests nobody has taken are waiting; returns how many, taking none."""
+def sent_at(line):
+    try: return calendar.timegm(time.strptime(json.loads(line)['at'], '%Y-%m-%dT%H:%M:%SZ'))
+    except (ValueError, KeyError): return 0
+
+# Shell thread ids with a request nobody has taken yet, and the ones an agent took (with the time). A conversation carries
+# `takenAt` from the moment its request is taken until its next one arrives: the page shows it as being worked on.
+QUEUED, TAKEN = {json.loads(x)['threadId'] for x in inbox_lines()[read_cursor():] if x.strip()}, {}
+def taken_of(doc):
+    tid = doc.get('shellThreadId')
+    return None if tid in QUEUED else TAKEN.get(tid, doc.get('takenAt'))
+def stamp(tids):
+    with lock:
+        w = [{'op': 'update', 'col': 'threads', 'id': i, 'data': {}} for i, d in DB['docs']['threads'].items() if d.get('shellThreadId') in tids and d.get('takenAt') != taken_of(d)]
+        if w: commit_writes(w)
+
+def peek_inbox(wait, grace=0):
+    """Blocks up to `wait` seconds until requests nobody has taken are waiting, the oldest for `grace` seconds or more (an
+    agent between two requests takes them at once, so the ones left then wait behind busy agents, or no agent runs);
+    returns how many, taking none."""
     end = time.time() + max(0, min(wait, 570))
     with lock:
         while True:
-            n, left = len(inbox_lines()) - read_cursor(), end - time.time()
-            if n > 0 or left <= 0: return {'pending': max(n, 0)}
-            lock.wait(min(left, 30))
+            lines, cur = inbox_lines(), read_cursor()
+            n, left = len(lines) - cur, end - time.time()
+            due = grace - (time.time() - sent_at(lines[cur])) if n > 0 else 30
+            if n > 0 and due <= 0: return {'pending': n}
+            if left <= 0: return {'pending': 0}
+            lock.wait(max(0.05, min(left, due, 30)))
 
 def take_inbox(wait):
     """Blocks up to `wait` seconds for requests the agent has not taken yet; returns them and marks them taken."""
@@ -251,7 +276,11 @@ def take_inbox(wait):
             if len(lines) > cur or left <= 0: break
             lock.wait(min(left, 30))
         open(CURSOR, 'w').write(str(len(lines)))
-    return [json.loads(x) for x in lines[cur:] if x.strip()]
+        took = [json.loads(x) for x in lines[cur:] if x.strip()]
+        at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        for t in took: QUEUED.discard(t['threadId']); TAKEN[t['threadId']] = at
+        stamp({t['threadId'] for t in took})
+    return took
 
 work = []; work_cv = threading.Condition()
 def enqueue(job):
@@ -832,7 +861,7 @@ class H(BaseHTTPRequestHandler):
                 ok = commit_writes(writes)
                 with lock: return self.send(200, dict(snapshot(), ok=ok))
             if self.path == '/api/pending':
-                return self.send(200, peek_inbox(float(body.get('wait') or 0)))
+                return self.send(200, peek_inbox(float(body.get('wait') or 0), float(body.get('grace') or 0)))
             if self.path == '/api/inbox':
                 return self.send(200, take_inbox(float(body.get('wait') or 0)))
             if self.path == '/api/ghresolve':

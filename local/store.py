@@ -11,7 +11,8 @@
                                                                       "failed <id>: <reason>" (exit 1 after the first failure)
   store.py [--port 8765] next [--wait 540]                            the page's next requests to Claude, one JSON line each;
                                                                       "idle" after the wait, "server stopped" (exit 3) once it is gone
-  store.py [--port 8765] wait                                          blocks, taking nothing, until the page has sent requests:
+  store.py [--port 8765] wait [--grace S]                              blocks, taking nothing, until the page has sent requests
+                                                                      (with --grace: and no agent took them for S seconds):
                                                                       "pending <n>", or "server stopped" (exit 3)
 
 The page shows every write at once."""
@@ -47,8 +48,9 @@ elif cmd == 'next':
     for it in items: print(json.dumps(it))
     if not items: print('idle')
 elif cmd == 'wait':
+    grace = float(a[a.index('--grace') + 1]) if '--grace' in a else 0
     while True:
-        try: n = call('pending', {'wait': 540}, timeout=600)['pending']
+        try: n = call('pending', {'wait': 540, 'grace': grace}, timeout=600)['pending']
         except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
             if isinstance(e, urllib.error.HTTPError): raise
             if isinstance(e, TimeoutError) or isinstance(getattr(e, 'reason', None), TimeoutError): continue
