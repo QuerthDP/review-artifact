@@ -744,12 +744,50 @@ def reanchor(was):
     finally: shutil.rmtree(tmp, ignore_errors=True)
     if writes: commit_writes(writes); log('moved', len(writes), 'doc(s) to the commits of the new series')
 
+def tidy(t): return '\n'.join(x.rstrip() for x in (t or '').strip().split('\n'))
+def message_of(c): return tidy('\n\n'.join(x for x in (c.get('subject'), c.get('body')) if x))
+
+def merge_message(base, ours, theirs):
+    """The message `ours` with the change from `base` to `theirs` made in it too, merged as git merges the lines of a
+    file. None when both rewrote the same lines differently."""
+    tmp = tempfile.mkdtemp(prefix='message-', dir=STATE)
+    try:
+        files = [os.path.join(tmp, n) for n in ('ours', 'base', 'theirs')]
+        for f, t in zip(files, (ours, base, theirs)): open(f, 'w').write(tidy(t) + '\n')
+        r = subprocess.run(['git', 'merge-file', '-p'] + files, capture_output=True, text=True, errors='replace')
+    finally: shutil.rmtree(tmp, ignore_errors=True)
+    if not 0 <= r.returncode <= 127: raise RuntimeError(f'git merge-file: {r.stderr.strip()[-300:]}')
+    return None if r.returncode else tidy(r.stdout)
+
+def message_plan(pending):
+    """What a new head makes of the accepted message changes. Each holds a whole message and the one it was written for
+    (`oldMessage`), the message its commit had on the review branch then, so those of one commit are steps on top of
+    one another. A step is not compared or folded in as a whole message: the head may have rewritten other lines of the
+    message, and they must stay. The steps up to the last one whose message, merged from the first step's old one, adds
+    nothing to the head's message are landed. Each later step is merged with the message as it stands, from its own old
+    one. Returns, by change id, ('landed',) when nothing is left to add, ('stale', why) when the head rewrote the same
+    lines, or ('fold', message, old message): the message to fold in and the one it replaces. A commit the head no
+    longer has, or with a change without `oldMessage`, is left out: its changes are compared and folded in whole."""
+    groups, plan = {}, {}
+    for i, d in pending:
+        if d.get('op') == 'reword': groups.setdefault(d.get('commit'), []).append((i, d))
+    for sha, group in groups.items():
+        c = next((c for c in REVIEW['data']['commits'] if c['sha'] == sha), None)
+        if not c or not all(d.get('oldMessage') for _, d in group): continue
+        head = on = message_of(c); base = group[0][1]['oldMessage']
+        has = max((n for n, (_, d) in enumerate(group, 1) if merge_message(base, head, d.get('message')) == head), default=0)
+        for n, (i, d) in enumerate(group, 1):
+            m = on if n <= has else merge_message(d['oldMessage'], on, d.get('message'))
+            if m is None: plan[i] = ('stale', 'the PR head rewrote the same lines of this message')
+            elif m == on: plan[i] = ('landed',)
+            else: plan[i] = ('fold', m, on); on = m
+    return plan
+
 def in_head(ch):
     """Whether the PR head already has an accepted change: its new message, no commit to drop, or its new lines where
     the old ones were."""
     commits = REVIEW['data']['commits']
-    tidy = lambda t: '\n'.join(x.rstrip() for x in (t or '').strip().split('\n'))
-    if ch.get('op') == 'reword': return any(tidy('\n\n'.join(x for x in (c.get('subject'), c.get('body')) if x)) == tidy(ch.get('message')) for c in commits)
+    if ch.get('op') == 'reword': return any(message_of(c) == tidy(ch.get('message')) for c in commits)
     if ch.get('op') == 'drop': return not any(c['sha'] == ch.get('commit') for c in commits)
     if ch.get('op') == 'insert': return any(c.get('subject') == subject_of(ch) for c in commits)
     # A change carried through later commits shows in the head as its last variant; when the lines are gone from some
@@ -777,8 +815,9 @@ def in_head(ch):
 def restart_review_branch():
     """On the viewer's own PR the review branch starts again from the new PR head, so the next accept never builds on a
     series the PR no longer has. The accepted changes the head does not have yet are folded in again, in the order they
-    were accepted; one the head already has becomes landed and one that no longer applies becomes stale. The branch as
-    it was is kept as review/pr-<N>-v<k>. Returns what to tell Claude."""
+    were accepted; one the head already has becomes landed and one that no longer applies becomes stale. A message
+    change is merged with the head's message (message_plan); its doc then holds the merged message. The branch as it
+    was is kept as review/pr-<N>-v<k>. Returns what to tell Claude."""
     if not REVIEW['data']['mine']: return ''
     pending = sorted(((i, d) for i, d in DB['docs']['changes'].items() if d.get('status') == 'accepted' and d.get('applied') and d.get('op') != 'description'),
                      key=lambda x: vnum(x[1].get('keptAs')))
@@ -786,16 +825,21 @@ def restart_review_branch():
     head = REVIEW['reviewVersion']
     ensure_worktree()
     if not pending and wgit('rev-parse', 'HEAD').strip() == head: return ''
+    plan = message_plan(pending)
     keep_version()
     wgit('reset', '-q', '--hard', head)
     writes, datas, landed, kept, stale = [], [], [], [], []
     off = {'applied': DEL, 'newCommit': DEL, 'commitUrl': DEL, 'compareUrl': DEL, 'keptAs': DEL}
     for i, d in pending:
-        if in_head(d):
+        todo = plan.get(i) or (('landed',) if in_head(d) else ('fold',))
+        if todo[0] == 'landed':
             landed.append(i); writes.append({'op': 'update', 'col': 'changes', 'id': i, 'data': {'status': 'landed', 'error': DEL}}); continue
+        if todo[0] == 'stale':
+            stale.append(i); writes.append({'op': 'update', 'col': 'changes', 'id': i, 'data': dict(off, status='stale', error=f'no longer applies to the new PR head: {todo[1]}')}); continue
+        merged = dict(zip(('message', 'oldMessage'), todo[1:]))
         keep = keep_version()
         try:
-            data = apply_change(i, d); data['keptAs'] = keep
+            data = dict(apply_change(i, dict(d, **merged)), keptAs=keep, **merged)
             kept.append(i); datas.append(data); writes.append({'op': 'update', 'col': 'changes', 'id': i, 'data': data})
         except Exception as e:
             wgit('rebase', '--abort', check=False); wgit('reset', '-q', '--hard', keep, check=False)
