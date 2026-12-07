@@ -722,11 +722,12 @@
   }
 
   // A change whose lines later commits edit again says in `later` ([{commit, old, new}]) how they read in each such commit
-  // before and after it; the server rewrites those commits too. On a commit after the change's own, this is the variant
-  // in force there, placed where that commit's file has its old lines, as an accepted change of that commit (drawn like
-  // one, without the line buttons: it is asked about and edited on the change's own commit). Null when there is none.
+  // before and after it; the server rewrites those commits too. One without `later` the server carries through the later
+  // commits by a three-way merge, so they get its own old and new lines. On a commit after the change's own, this is the
+  // variant in force there, placed where that commit's file has its old lines, as an accepted change of that commit (drawn
+  // like one, without the line buttons: it is asked about and edited on the change's own commit). Null when there is none.
   function variantAt(x, ci, f, loose) {
-    if (x.status !== 'accepted' || !x.path || x.path !== f.path || !(x.later || []).length || !f.text) return null;
+    if (x.status !== 'accepted' || !x.path || x.path !== f.path || !f.text) return null;
     // A change whose lines a later accepted change has replaced altogether shows nowhere any more: its variants would be stale.
     if (!liveBlock(x.commit, x.path, x.id)) return null;
     const at = COMMITS.findIndex(c => c.sha === x.commit); if (at < 0 || at >= ci) return null;
