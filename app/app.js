@@ -731,7 +731,7 @@
     // A change whose lines a later accepted change has replaced altogether shows nowhere any more: its variants would be stale.
     if (!liveBlock(x.commit, x.path, x.id)) return null;
     const at = COMMITS.findIndex(c => c.sha === x.commit); if (at < 0 || at >= ci) return null;
-    let pair = x, best = at; x.later.forEach(e => { const k = COMMITS.findIndex(c => c.sha === e.commit); if (k > best && k <= ci) { best = k; pair = e; } });
+    let pair = x, best = at; (x.later || []).forEach(e => { const k = COMMITS.findIndex(c => c.sha === e.commit); if (k > best && k <= ci) { best = k; pair = e; } });
     const old = pair.old || [], near = pair.startLine || pair.line || x.startLine || x.line || 0; if (!old.length) return null;
     let hit = -1; for (let i = 0; i + old.length <= f.text.length; i++) if (old.every((s, k) => f.text[i + k] === s) && (hit < 0 || Math.abs(i + 1 - near) < Math.abs(hit + 1 - near))) hit = i;
     // A variant of a change made on top of another has old lines only the review branch has: with `loose` it comes back
