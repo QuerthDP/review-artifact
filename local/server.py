@@ -385,6 +385,31 @@ def gh_resolve(root_id, resolve):
     log('github thread', root_id, 'resolved' if state else 'reopened')
     return state
 
+REACT_EMOJI = ('+1', '-1', 'laugh', 'hooray', 'confused', 'heart', 'rocket', 'eyes')
+REACT_PATH = {'pull': 'pulls/comments/{}', 'issue': 'issues/comments/{}', 'pr': 'issues/{}'}
+
+def gh_react(kind, rid, content, on):
+    """Adds (or takes back) the user's reaction to one GitHub comment of this PR or to its description, only when the user
+    asks from the page. Returns the comment's reaction counts and the user's own reactions, as GitHub has them after."""
+    if kind not in REACT_PATH or content not in REACT_EMOJI: raise ValueError('unknown reaction')
+    gh = REVIEW['data']['gh']
+    items = [c for t in gh.get('threads', []) for c in t.get('comments', [])] + list(gh.get('conversation', [])) + [gh.get('description') or {}]
+    item = next((c for c in items if (c.get('react') or {}) == {'kind': kind, 'id': rid}), None)
+    if not item: raise ValueError('no such comment on this PR')
+    base = f"repos/{SLUG}/{REACT_PATH[kind].format(rid)}/reactions"
+    def mine(): return [r for page in json.loads(run('gh', 'api', '--paginate', '--slurp', base + '?per_page=100')) for r in page if (r.get('user') or {}).get('login') == LOGIN]
+    if on: run('gh', 'api', '-X', 'POST', base, '-f', f'content={content}')
+    else:
+        for r in mine():
+            if r['content'] == content: run('gh', 'api', '-X', 'DELETE', f"{base}/{r['id']}")
+    roll = json.loads(run('gh', 'api', f"repos/{SLUG}/{REACT_PATH[kind].format(rid)}")).get('reactions') or {}
+    item['reactions'] = {k: roll[k] for k in REACT_EMOJI if roll.get(k)}
+    item['myReactions'] = sorted({r['content'] for r in mine()}) if item['reactions'] else []
+    try: json.dump(gh, open(os.path.join(STATE, 'gh.json'), 'w'))
+    except OSError: pass
+    log('github reaction', kind, rid, content, 'added' if on else 'removed')
+    return {'reactions': item['reactions'], 'myReactions': item['myReactions']}
+
 # ---- the review branch: accepted changes, on the user's own PR -----------------------------------------------------
 def wgit(*a, check=True, env=None): return git(*a, cwd=WT, check=check, env=env)
 
@@ -912,6 +937,11 @@ class H(BaseHTTPRequestHandler):
                 try: return self.send(200, {'resolved': gh_resolve(int(body['rootCommentId']), bool(body.get('resolve')))})
                 except Exception as e:
                     log('github resolve failed', body.get('rootCommentId'), e)
+                    return self.send(502, {'error': str(e)[:300], 'code': 'github_failed'})
+            if self.path == '/api/ghreact':
+                try: return self.send(200, gh_react(body.get('kind'), int(body['id']), body.get('content'), bool(body.get('on'))))
+                except Exception as e:
+                    log('github reaction failed', body.get('kind'), body.get('id'), e)
                     return self.send(502, {'error': str(e)[:300], 'code': 'github_failed'})
             if self.path == '/api/claude':
                 return self.send(200, {'threadId': route(body.get('threadId'), body.get('text') or '')})

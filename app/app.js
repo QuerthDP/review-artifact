@@ -70,6 +70,7 @@
     const first = t.comments[0];
     d.innerHTML = '<summary class="card-head"><b>' + esc(first.author) + '</b>' + pills + '<span>' + t.comments.length + ' comment' + (t.comments.length > 1 ? 's' : '') + ' · GitHub ' + esc(t.ghPath) + (t.ghLine ? ':' + t.ghLine : '') + '</span><a href="' + esc(first.url) + '" target="_blank" rel="noopener">open on GitHub</a></summary>' +
       t.comments.map(c => '<div class="ghc"><div class="ghwho"><b>' + esc(c.author) + '</b> <span>' + esc((c.at || '').slice(0, 10)) + '</span></div><div class="ghbody">' + cleanHTML(c.html) + '</div></div>').join('');
+    d.querySelectorAll(':scope > .ghc').forEach((el, i) => { const b = reactBar(t.comments[i]); if (b) el.appendChild(b); });
     Object.values(comments).filter(x => x.replyTo === t.id || (x.replyTo && x.replyToCommentId && x.replyToCommentId === t.rootCommentId)).forEach(x => d.appendChild(card(x)));
     aboutChats(t.id, d).forEach(x => d.appendChild(x));
     if (openAsk && openAsk.about === t.id) d.open = true;
@@ -90,6 +91,46 @@
       d.appendChild(row);
     }
     return d;
+  }
+  // Reactions on a GitHub comment or the PR description: GitHub's counts, the viewer's own highlighted. In the local app
+  // a click adds or takes back the viewer's reaction on GitHub through the server (the page changes at once and goes
+  // back if GitHub refuses), and "☺ +" opens the eight emoji GitHub offers; elsewhere the counts are only shown.
+  const REACT_EMOJI = [['+1', '👍'], ['-1', '👎'], ['laugh', '😄'], ['hooray', '🎉'], ['confused', '😕'], ['heart', '❤️'], ['rocket', '🚀'], ['eyes', '👀']];
+  const reactOpen = new Set();
+  function reactBar(c) {
+    if (!c || !c.react) return null;
+    const key = c.react.kind + ':' + c.react.id, counts = c.reactions || {}, mine = new Set(c.myReactions || []), can = !!R.cfg.local;
+    const shown = REACT_EMOJI.filter(([k]) => counts[k] || (can && reactOpen.has(key)));
+    if (!shown.length && !can) return null;
+    const bar = document.createElement('div'); bar.className = 'reacts';
+    shown.forEach(([k, e]) => {
+      const b = document.createElement(can ? 'button' : 'span'); b.className = 'react' + (mine.has(k) ? ' mine' : '');
+      b.textContent = e + (counts[k] ? ' ' + counts[k] : ''); b.title = (mine.has(k) ? 'Take back your ' : can ? 'React with ' : '') + k;
+      if (can) { b.dataset.act = 'react'; b.onclick = ev => { ev.preventDefault(); ev.stopPropagation(); react(c, k, !mine.has(k)); }; }
+      bar.appendChild(b);
+    });
+    if (can) {
+      const add = document.createElement('button'); add.className = 'react add'; add.textContent = reactOpen.has(key) ? '×' : '☺ +';
+      add.title = reactOpen.has(key) ? 'Close the emoji' : 'Add a reaction on GitHub';
+      add.onclick = ev => { ev.preventDefault(); ev.stopPropagation(); if (reactOpen.has(key)) reactOpen.delete(key); else reactOpen.add(key); renderAll(); };
+      bar.appendChild(add);
+    }
+    return bar;
+  }
+  async function react(c, k, on) {
+    const before = { reactions: Object.assign({}, c.reactions || {}), myReactions: (c.myReactions || []).slice() };
+    const n = (c.reactions && c.reactions[k]) || 0;
+    c.reactions = Object.assign({}, c.reactions || {}, { [k]: Math.max(0, n + (on ? 1 : -1)) });
+    if (!c.reactions[k]) delete c.reactions[k];
+    c.myReactions = on ? (c.myReactions || []).concat([k]) : (c.myReactions || []).filter(x => x !== k);
+    reactOpen.delete(c.react.kind + ':' + c.react.id); renderAll();
+    try {
+      const res = await fetch('api/ghreact', { method: 'POST', headers: { 'content-type': 'application/json', 'x-review': '1' }, body: JSON.stringify({ kind: c.react.kind, id: c.react.id, content: k, on }) });
+      const j = await res.json().catch(() => ({}));
+      if (res.status === 404) throw new Error('the review server predates reactions; restart it to react');
+      if (!res.ok) throw new Error(j.error || String(res.status));
+      c.reactions = j.reactions || {}; c.myReactions = j.myReactions || []; renderAll();
+    } catch (e) { Object.assign(c, before); renderAll(); toast('GitHub reaction failed: ' + e.message); }
   }
   // In the local app the user's resolve / unresolve (d or the button) also goes to GitHub through the server. The page
   // state changes at once; if GitHub refuses, a resolve stays marked on this page only and the error is shown.
@@ -999,6 +1040,7 @@
       d.addEventListener('toggle', () => { if (d.open) ghClosed.delete(key); else ghClosed.add(key); });
       const body = isDesc && !c.html ? '<span class="empty">No description provided.</span>' : cleanHTML(c.html);
       d.innerHTML = '<summary class="card-head"><b>' + esc(c.author) + '</b><span>' + esc(c.kind) + ' · ' + esc((c.at || '').slice(0, 10)) + '</span><a href="' + esc(c.url) + '" target="_blank" rel="noopener">open on GitHub</a></summary><div class="ghc"><div class="ghbody">' + body + '</div></div>';
+      { const rb = reactBar(isDesc ? GH.description : c); if (rb) d.querySelector(':scope > .ghc').appendChild(rb); }
       Object.values(comments).filter(x => x.replyToConv === c.url).forEach(x => d.appendChild(card(x)));
       if (isDesc) Object.values(changes).filter(x => isDescChg(x) && x.status !== 'landed').sort(byIdNum).forEach(x => d.appendChild(changeCard(x)));
       aboutChats(c.url, d).forEach(x => d.appendChild(x));
