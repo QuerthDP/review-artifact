@@ -337,7 +337,13 @@
   }
   // ---------- syntax highlighting and intra-line change marks ----------
   const LANG = { rs: 'rust', toml: 'ini', lock: 'ini', yml: 'yaml', yaml: 'yaml', md: 'markdown', json: 'json', sh: 'bash' };
-  function langOf(path) { const m = /\.([a-z]+)$/i.exec(path); return (m && LANG[m[1].toLowerCase()]) || 'plaintext'; }
+  // Extensions not in LANG go by highlight.js's own names and aliases (cc, hh, cpp, py, js, go, ...).
+  function langOf(path) {
+    const m = /\.([a-z0-9+]+)$/i.exec(path); if (!m) return 'plaintext';
+    const ext = m[1].toLowerCase();
+    if (LANG[ext]) return LANG[ext];
+    return window.hljs && hljs.getLanguage(ext) ? ext : 'plaintext';
+  }
   function hl(text, lang) {
     if (!window.hljs || lang === 'plaintext') return esc(text);
     try { return hljs.highlight(text, { language: lang, ignoreIllegals: true }).value; } catch (e) { return esc(text); }
