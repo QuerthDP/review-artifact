@@ -273,7 +273,9 @@ def reconcile():
         snap = snapshot(review, list(live.values()), 'rebuild')
         r2, c2 = pending()  # last look: abort if anything moved since the snapshot
         if fingerprint(r2, c2) != fingerprint(review, list(live.values())): raise SystemExit('draft changed on GitHub during sync; nothing deleted, rerun')
-        api('DELETE', f'pulls/{PR}/reviews/{review["id"]}')
+        try: api('DELETE', f'pulls/{PR}/reviews/{review["id"]}')
+        except GhError as e:
+            if live or 'Not Found' not in str(e): raise  # GitHub drops a pending review with its last comment
     try:
         try: rv, ids = create_review(body, [a for _, a in items])
         except GhError:
