@@ -117,7 +117,7 @@ header.top { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; b
 .react { font: inherit; font-size: 12px; line-height: 1; padding: 3px 7px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--fg); }
 button.react { cursor: pointer; } button.react:hover { border-color: var(--accent); }
 .react.mine { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); } .react.add { color: var(--muted); }
-.ghbody { overflow-wrap: anywhere; } .ghbody img { max-width: 100%; height: auto; vertical-align: middle; } .ghbody pre { overflow-x: auto; } .ghbody details { margin: 4px 0; } .ghbody .imgalt { display: inline-block; padding: 1px 6px; border: 1px solid currentColor; border-radius: 4px; font-size: 11px; opacity: .8; }
+.ghbody { overflow-wrap: anywhere; } .ghbody img { max-width: 100%; height: auto; vertical-align: middle; } .ghbody pre { overflow-x: auto; } .ghbody details { margin: 4px 0; } :is(.mdtext, .ghbody) .imgalt { display: inline-block; padding: 1px 6px; border: 1px solid currentColor; border-radius: 4px; font-size: 11px; opacity: .8; }
 .fbpanel { position: fixed; right: 16px; top: calc(var(--head-h, 60px) + 8px); width: min(460px, calc(100vw - 32px)); max-height: calc(100vh - var(--head-h, 60px) - 24px); overflow: auto; z-index: 45; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.18); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
 .subev { display: flex; gap: 14px; font-size: 13px; } .subconv { font-size: 13px; }
 #sub-body { min-height: 70px; }
@@ -143,7 +143,16 @@ body.queue-hidden main { grid-template-columns: minmax(0, 1fr); } body.queue-hid
 .commit-card h2 { margin: 0 0 4px; font-size: 17px; font-weight: 600; text-wrap: balance; }
 .meta { color: var(--muted); font-size: 12px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 .meta code, .sha { font-family: var(--mono); font-size: 12px; }
-.msg { white-space: pre-wrap; margin: 10px 0 0; color: var(--fg); font-size: 13px; max-width: 70ch; }
+/* rendered Markdown: commit messages (.mdtext) and GitHub's own HTML (.ghbody) */
+.mdtext, .ghbody { overflow-wrap: anywhere; } .msgplain { white-space: pre-wrap; }
+:is(.mdtext, .ghbody) > :first-child { margin-top: 0; } :is(.mdtext, .ghbody) > :last-child { margin-bottom: 0; }
+:is(.mdtext, .ghbody) :is(p, ul, ol, pre, blockquote, table) { margin: 0 0 10px; } :is(.mdtext, .ghbody) :is(ul, ol) { padding-left: 22px; } :is(.mdtext, .ghbody) li > :is(p, ul, ol) { margin: 2px 0; }
+:is(.mdtext, .ghbody) :is(h1, h2, h3, h4, h5, h6) { margin: 14px 0 6px; font-size: 14px; font-weight: 600; text-transform: none; letter-spacing: normal; color: inherit; } :is(.mdtext, .ghbody) h1 { font-size: 17px; } :is(.mdtext, .ghbody) h2 { font-size: 15px; }
+:is(.mdtext, .ghbody) code, #commit h2 code, .step code { font-family: var(--mono); font-size: .92em; background: var(--hunk-bg); border-radius: 3px; padding: 1px 4px; }
+:is(.mdtext, .ghbody) pre { font-family: var(--mono); font-size: 12px; background: var(--hunk-bg); border-radius: 6px; padding: 8px; overflow-x: auto; white-space: pre; } :is(.mdtext, .ghbody) pre code { font-size: inherit; background: none; padding: 0; }
+:is(.mdtext, .ghbody) blockquote { padding: 0 10px; border-left: 3px solid var(--line); color: var(--muted); }
+:is(.mdtext, .ghbody) table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-size: inherit; } :is(.mdtext, .ghbody) :is(th, td) { border: 1px solid var(--line); padding: 3px 8px; }
+.msg { margin: 10px 0 0; color: var(--fg); font-size: 13px; max-width: 70ch; }
 .filelist { margin: 12px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; font-family: var(--mono); font-size: 12px; }
 .filelist a { color: var(--fg); text-decoration: none; }
 .filelist a:hover { text-decoration: underline; }
@@ -318,4 +327,5 @@ tr.ovnew.prev td.ovg, tr.ovnew.prev td.ovn { opacity: .55; }
 </main>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/15.0.12/marked.min.js"></script>
 <script src="loader.js"></script>

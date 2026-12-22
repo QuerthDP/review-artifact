@@ -335,6 +335,18 @@
     parts.forEach((p, i) => { out += (i % 2) ? '<pre>' + esc(p.replace(/^\w*\n/, '')) + '</pre>' : inline(p); });
     return out;
   }
+  // Commit messages as GitHub-flavoured Markdown (marked). A message is plain text from the PR's author: HTML in it stays
+  // literal text, only web and mail links work, and its own line breaks are kept (trailers). Without marked: as written.
+  const marker = window.marked && marked.Marked ? new marked.Marked({ gfm: true, breaks: true, renderer: { html: t => esc(t.text) } }) : null;
+  function msgHTML(s, inline) {
+    const plain = '<span class="msgplain">' + esc(s) + '</span>';
+    if (!marker) return plain;
+    try {
+      const d = document.createElement('template'); d.innerHTML = cleanHTML(inline ? marker.parseInline(String(s)) : marker.parse(String(s)));
+      d.content.querySelectorAll('a').forEach(a => { if (!/^(https?:|mailto:)/i.test(a.getAttribute('href') || '')) a.removeAttribute('href'); });
+      return d.innerHTML;
+    } catch (e) { return plain; }
+  }
   // ---------- syntax highlighting and intra-line change marks ----------
   const LANG = { rs: 'rust', toml: 'ini', lock: 'ini', yml: 'yaml', yaml: 'yaml', md: 'markdown', json: 'json', sh: 'bash' };
   // Extensions not in LANG go by highlight.js's own names and aliases (cc, hh, cpp, py, js, go, ...).
@@ -491,7 +503,7 @@
       const tip = kinds.filter(k => k[0]).map(k => k[0] + ' ' + (k[0] > 1 ? k[3] : k[2]));
       const viewed = isCommitViewed(c); if (viewed) tip.unshift('all files viewed');
       const b = document.createElement('button'); b.className = 'step' + (i === current ? ' active' : '') + (viewed ? ' viewed' : ''); b.dataset.ci = String(i); b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', i === current);
-      b.innerHTML = '<span class="n">' + (i + 1) + '/' + COMMITS.length + ' · ' + esc(c.short) + (isDropped(c.sha) ? ' · <span class="dropmark">dropped</span>' : '') + (addedAfter(c.sha).length ? ' · <span class="dropmark" title="The review branch has ' + addedAfter(c.sha).length + ' new commit' + (addedAfter(c.sha).length > 1 ? 's' : '') + ' after this one">+' + addedAfter(c.sha).length + '</span>' : '') + '</span>' + (viewed ? '<span class="viewmark" aria-hidden="true">✓</span>' : '') + '<span class="s">' + esc((Object.values(changes).find(x => x.commit === c.sha && x.op === 'reword' && x.status === 'accepted' && x.message) || {}).message ? String(Object.values(changes).find(x => x.commit === c.sha && x.op === 'reword' && x.status === 'accepted' && x.message).message).split('\n')[0] : c.subject) + '</span><span class="dots">' + dots + '</span>';
+      b.innerHTML = '<span class="n">' + (i + 1) + '/' + COMMITS.length + ' · ' + esc(c.short) + (isDropped(c.sha) ? ' · <span class="dropmark">dropped</span>' : '') + (addedAfter(c.sha).length ? ' · <span class="dropmark" title="The review branch has ' + addedAfter(c.sha).length + ' new commit' + (addedAfter(c.sha).length > 1 ? 's' : '') + ' after this one">+' + addedAfter(c.sha).length + '</span>' : '') + '</span>' + (viewed ? '<span class="viewmark" aria-hidden="true">✓</span>' : '') + '<span class="s">' + esc((Object.values(changes).find(x => x.commit === c.sha && x.op === 'reword' && x.status === 'accepted' && x.message) || {}).message ? String(Object.values(changes).find(x => x.commit === c.sha && x.op === 'reword' && x.status === 'accepted' && x.message).message).split('\n')[0] : c.subject).replace(/`([^`]+)`/g, '<code>$1</code>') + '</span><span class="dots">' + dots + '</span>';
       if (tip.length) b.title = tip.join(' · ');
       b.onclick = () => go(i); el.appendChild(b);
     });
@@ -1112,7 +1124,7 @@
     const c = COMMITS[current];
     const add = c.files.reduce((s, f) => s + f.add, 0), del = c.files.reduce((s, f) => s + f.del, 0), bs = c.files.map(f => branchStat(c, f) || f);
     const brTotal = bs.some((b, i) => b !== c.files[i]) ? { add: bs.reduce((s, b) => s + b.add, 0), del: bs.reduce((s, b) => s + b.del, 0) } : null;
-    el.innerHTML = '<h2 id="commit' + (current + 1) + '-' + esc(c.short) + '">' + esc(c.subject) + '</h2><div class="meta"><a class="sha" href="' + REPO + '/pull/' + PR_NUMBER + '/commits/' + c.sha + '" target="_blank" rel="noopener">' + esc(c.short) + '</a><span>' + c.files.length + ' files</span>' + statHtml({ add, del }, brTotal) + '</div>' + (c.body ? '<p class="msg">' + esc(c.body) + '</p>' : '') + '<ul class="filelist">' + c.files.map(f => '<li><a href="#' + fileId(current, f.path) + '" data-jump="' + esc(fileId(current, f.path)) + '">' + esc(f.path) + '</a> ' + statHtml(f, branchStat(c, f)) + '</li>').join('') + '</ul>';
+    el.innerHTML = '<h2 id="commit' + (current + 1) + '-' + esc(c.short) + '">' + msgHTML(c.subject, true) + '</h2><div class="meta"><a class="sha" href="' + REPO + '/pull/' + PR_NUMBER + '/commits/' + c.sha + '" target="_blank" rel="noopener">' + esc(c.short) + '</a><span>' + c.files.length + ' files</span>' + statHtml({ add, del }, brTotal) + '</div>' + (c.body ? '<div class="msg mdtext">' + msgHTML(c.body) + '</div>' : '') + '<ul class="filelist">' + c.files.map(f => '<li><a href="#' + fileId(current, f.path) + '" data-jump="' + esc(fileId(current, f.path)) + '">' + esc(f.path) + '</a> ' + statHtml(f, branchStat(c, f)) + '</li>').join('') + '</ul>';
     el.querySelectorAll('a[data-jump]').forEach(a => a.onclick = e => { e.preventDefault(); const t = document.getElementById(a.getAttribute('data-jump')); if (t) { t.classList.remove('collapsed'); const tg = t.querySelector('[data-toggle]'); if (tg) tg.textContent = '▾'; t.scrollIntoView({ block: 'start' }); } });
     const viewedCount = c.files.filter(f => lsGet('viewed:' + c.sha + ':' + f.path) === '1').length;
     const tb = document.createElement('div'); tb.className = 'toolbar';
@@ -1133,16 +1145,16 @@
     // keeps its diff and its card says it is gone). A change still being accepted is previewed under the old title.
     cchg.filter(x => x.status === 'accepting').forEach(x => {
       if (x.op === 'drop') { h2.classList.add('ovdrop'); h2.insertAdjacentHTML('afterend', '<div class="ovmsg"><span class="ovmark">dropped</span> (accepting…)</div>'); }
-      else if (x.op === 'reword') h2.insertAdjacentHTML('afterend', '<div class="ovmsg"><span class="ovmark">new message</span> (accepting…)\n' + esc(x.message || '') + '</div>');
+      else if (x.op === 'reword') h2.insertAdjacentHTML('afterend', '<div class="ovmsg"><span class="ovmark">new message</span> (accepting…)<div class="mdtext">' + msgHTML(x.message || '') + '</div></div>');
     });
     // A commit added after this one exists only on the review branch: the page shows the PR's commits, so it is named
     // here and becomes a commit of its own on the page once the review branch is pushed to the PR.
-    addedAfter(c.sha).forEach(x => { const m = el.querySelector('.msg') || el.querySelector('.meta') || h2; m.insertAdjacentHTML('afterend', '<div class="ovmsg"><span class="ovmark">' + (x.split ? 'split' : 'new commit') + '</span> On the review branch ' + (x.split ? 'part of this commit is now a commit of its own after it' : 'a new commit follows this one') + ': <b>' + esc(String(x.message || '').split('\n')[0]) + '</b>. ' + (x.split ? 'The diff below still shows the moved lines; ' : '') + 'It shows as a commit here after Push to the PR.</div>'); });
+    addedAfter(c.sha).forEach(x => { const m = el.querySelector('.msg') || el.querySelector('.meta') || h2; m.insertAdjacentHTML('afterend', '<div class="ovmsg"><span class="ovmark">' + (x.split ? 'split' : 'new commit') + '</span> On the review branch ' + (x.split ? 'part of this commit is now a commit of its own after it' : 'a new commit follows this one') + ': <b>' + msgHTML(String(x.message || '').split('\n')[0], true) + '</b>. ' + (x.split ? 'The diff below still shows the moved lines; ' : '') + 'It shows as a commit here after Push to the PR.</div>'); });
     if (isDropped(c.sha)) h2.insertAdjacentHTML('beforeend', ' <span class="pill dropped" title="Dropped from the review branch by an accepted change">dropped</span>');
     cchg.filter(x => x.status === 'accepted' && x.op === 'reword' && x.message).forEach(x => {
       const lines = String(x.message).split('\n'), subj = lines[0], body = lines.slice(1).join('\n').replace(/^\n+/, '');
-      h2.textContent = subj; const m = el.querySelector('.msg');
-      if (m) { if (body) m.textContent = body; else m.remove(); } else if (body) { const p = document.createElement('p'); p.className = 'msg'; p.textContent = body; el.querySelector('.meta').insertAdjacentElement('afterend', p); }
+      h2.innerHTML = msgHTML(subj, true); const m = el.querySelector('.msg');
+      if (m) { if (body) m.innerHTML = msgHTML(body); else m.remove(); } else if (body) { const p = document.createElement('div'); p.className = 'msg mdtext'; p.innerHTML = msgHTML(body); el.querySelector('.meta').insertAdjacentElement('afterend', p); }
     });
     threadsAt(c.sha, null, null).forEach(t => g.appendChild(threadCard(t, h2)));
     ghAt(c.sha, null, null).forEach(t => g.appendChild(ghThreadCard(t)));
